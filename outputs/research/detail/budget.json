@@ -1,0 +1,26 @@
+{
+  "diffuse": {
+    "preview": null,
+    "fixed": null,
+    "pt": null,
+    "qmc": null
+  },
+  "dynamic": {
+    "preview": null,
+    "fixed": null,
+    "pt": null,
+    "qmc": null
+  },
+  "glossy": {
+    "preview": null,
+    "fixed": null,
+    "pt": null,
+    "qmc": null
+  },
+  "hidden": {
+    "preview": null,
+    "fixed": null,
+    "pt": null,
+    "qmc": null
+  }
+}

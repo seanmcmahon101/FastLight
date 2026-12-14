@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FastLight · Research preview</title>
+<style>
+/*STYLES*/
+body{max-width:1360px}
+header strong{font-weight:400;color:var(--muted);font-size:.9rem;letter-spacing:0;border-left:1px solid var(--rule);padding-left:16px;margin-left:6px}
+h2{letter-spacing:-.01em}
+#stage img{height:100%}
+figure .line{min-height:36px}
+#right{max-width:180px}
+#map{padding:5px 10px;font-size:.9rem}
+#map[aria-pressed=true]{background:#324449;border-color:#7ccebe}
+#scale{display:inline-block;width:90px;height:8px;margin:0 6px;background:linear-gradient(90deg,#0a101d,#184567 10%,#2da2a2 25%,#f2a147 50%,#fff9d9)}
+#bar{margin:12px 0}
+#caption{max-width:62ch}
+#table{overflow:auto}
+#outcome{display:flex;gap:16px;align-items:baseline;flex-wrap:wrap;margin-top:14px}
+#outcome span{color:var(--muted);font-size:.9rem}
+#outcome span.pass{color:#8fd7bd}
+#evaluation{border-top:1px solid var(--rule);margin-top:30px;padding-top:24px}
+#evaluation h2{margin-bottom:12px}
+#evaluation p{line-height:1.65;max-width:62ch}
+#evidence{flex:1.13}
+#summary{flex:1}
+#switch{margin-top:12px}
+#evaluation th,#evaluation td{padding:7px 4px}
+#evaluation tr{cursor:default}
+#evidence th,#evidence td{text-align:left}
+#summary p+p{margin-top:10px}
+#graph{vertical-align:middle;width:100%;height:72px}
+#notice{margin-top:6px}
+#times{border-top:1px solid var(--rule);margin-top:24px;padding-top:24px}
+#times>div{overflow:auto}
+#times p{margin:7px 0;max-width:75ch}
+#times tr{cursor:default}
+@media(max-width:940px){#times{max-width:600px;margin:24px auto 0}}
+nav{margin:18px 0}
+@media(max-width:940px){#evaluation{max-width:600px;margin:28px auto 0}#summary{margin-top:24px}}
+@media(max-width:530px){#left{font-size:1rem}#right{max-width:130px}header strong{padding-left:10px}select{margin-left:4px}#group{max-width:220px}}
+</style>
+<header>
+<h1><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffbf73" stroke-width="2.4"><path d="M2 21 12 3h10M8 21l7-12h7M15 21l3-6h4"/></svg>FastLight <strong>Research preview</strong></h1>
+<label>Experiment<select id="group"><option value="detail">512 px · Detail</option><option value="comparison">128 px · Original vs preview</option><option value="grid">128 px · Sampling methods</option></select></label>
+</header>
+<nav aria-label="Scene"></nav>
+<main>
+<section>
+<figure>
+<div class="line"><h2 id="left"></h2><label>Compare with<select id="right"></select></label></div>
+<div id="stage"><img id="truth" alt="Comparison image"><img id="render" alt="Selected experiment">
+<div id="split"><svg width="36" height="36" viewBox="0 0 36 36"><circle cx="18" cy="18" r="17" fill="#fff"/><path d="m14 13-5 5 5 5m8-10 5 5-5 5" stroke="#191919" stroke-width="2" fill="none"/></svg></div>
+<input type="range" min="0" max="100" value="50" aria-label="Reveal selected render on left"></div>
+<div class="line" id="switch"><button id="map" aria-pressed="false">Error map</button><small id="legend"></small></div>
+<figcaption id="caption">Drag the divider to compare the last frame of the first run. Select a method in the table to change the left image.</figcaption>
+</figure>
+<aside>
+<div class="line"><h2>Measured frames</h2><label>Samples / pixel<select id="spp"></select></label></div>
+<div id="table"><table><thead><tr><th>Method</th><th>Rays/px</th><th>ms</th><th>relMSE</th><th>FLIP</th></tr></thead><tbody id="methods"></tbody></table></div>
+<div id="outcome" aria-live="polite"></div>
+<p id="notice"></p>
+<div id="detail">
+<div class="line"><h2>Frame time</h2><strong id="total"></strong></div>
+<div id="bar"></div><div id="timing"></div>
+<p id="message"></p></div>
+</aside>
+</section>
+<section id="evaluation">
+<div id="evidence">
+<h2>Paired trials · 128 px</h2>
+<p id="study"></p>
+<table><thead><tr><th>Estimator</th><th>relMSE</th><th>FLIP</th><th>Rays/px</th></tr></thead><tbody id="runs"></tbody></table>
+</div>
+<div id="summary">
+<h2>Mean signed error</h2>
+<svg id="graph" viewBox="0 0 400 72" role="img" aria-label="Mean signed error and 95 percent confidence interval around zero"></svg>
+<p id="bias"></p>
+<p id="effect"></p>
+</div>
+</section>
+<article id="times">
+<h2 id="times-title"></h2>
+<p>Each method picked its sample count from separate calibration frames. The budget is 33.33 ms. Measured times include training and inference. An asterisk indicates a mean over budget.</p>
+<div><table><thead><tr><th>Method</th><th>spp</th><th>Rays/px</th><th>Mean ms</th><th>p95 ms</th><th>relMSE</th><th>FLIP</th></tr></thead><tbody id="timebody"></tbody></table></div>
+</article>
+<footer><a id="csv" download>Frame results CSV</a><a href="sustained/results.csv">Time budget CSV</a><a href="validation/summary.json">Trial statistics</a><a href="../../PREVIEW.md">Research notes</a><a href="../bench/index.html">Original study</a></footer>
+</main>
+<script>
+const data=/*DATA*/null;
+const $=s=>document.querySelector(s);
+const names={pt:"Path tracing",nrc:"Standard cache",preview:"FastLight 2",restir:"With ReSTIR DI",fixed:"Fixed filter",qmc:"Sobol tracing",incident:"Incident cache",original:"FastLight 1",reference:"Reference"};
+const desc={
+ preview:"The network predicts 16 directional values and weights eight ways to combine independent and correlated paths. Training reuses the previous frame. Each camera path also tests connections to light paths.",
+ fixed:"The same light connections and sample streams run with a fixed spatial filter and no network. This isolates the cost and benefit of learning.",
+ qmc:"Randomly shifted Sobol samples drive camera paths with direct light sampling. No learned control or light subpaths.",
+ restir:"The preview uses reservoir resampling for direct lighting at the camera hit. Timings include the extra camera pass.",
+ incident:"The directional cache runs alone with exact integration of its 16 cells and independent Monte Carlo correction. This local baseline omits light connections, spatial correction and the physics penalty.",
+ original:"The first prototype traces extra rays for the cache integral and trains on separate paths. Network inference runs on PyTorch.",
+ nrc:"The original cache replaces path tails without residual correction. This saves work and may introduce bias.",
+ pt:"The original path tracer uses ReSTIR for direct lighting and traces full continuations."};
+const scenes={diffuse:"Diffuse room",dynamic:"Light change",glossy:"Glossy room",hidden:"Hidden light"};
+let scene="glossy",method="preview",error=false;
+for(const [s,label] of Object.entries(scenes)){
+ let b=document.createElement("button");b.innerHTML='<img alt="" src="detail/'+s+'/reference.png">'+label;
+ b.onclick=()=>{scene=s;update()};$("nav").append(b);
+}
+function group(){
+ const spec=data[$("#group").value].spec;
+ $("#spp").replaceChildren(...spec.grid.map(n=>new Option(n,n,false,n===8)));
+ $("#spp").disabled=spec.grid.length===1;
+ $("#right").replaceChildren(...["reference",...spec.arms].map(k=>new Option(names[k],k)));
+ if($("#group").value==="detail"){
+  $("#right").add(new Option("Progressive · 512 spp","average"));
+  $("#right").add(new Option("Independent weight","weights"));
+ }
+ method="preview";update();
+}
+function update(){
+ const key=$("#group").value, d=data[key], spec=d.spec;
+ const rows=d.rows.filter(r=>r.scene===scene&&r.spp===$("#spp").value);
+ document.querySelectorAll("nav button").forEach((b,i)=>b.setAttribute("aria-pressed",Object.keys(scenes)[i]===scene));
+ $("#left").textContent=names[method];
+ $("#methods").replaceChildren();
+ for(const m of spec.arms){
+  let r=rows.find(a=>a.method===m);
+  let tr=$("#methods").insertRow(), b=document.createElement("button");
+  b.textContent=names[m];b.setAttribute("aria-pressed",m===method);
+  tr.insertCell().append(b);
+  for(let k of ["rpp","total_ms","relmse","flip"])tr.insertCell().textContent=(+r[k]).toFixed(k==="rpp"?1:k==="total_ms"?2:4);
+  tr.classList.toggle("current",m===method);
+  tr.onclick=e=>{method=m;if($("#right").value===m)$("#right").value="reference";update();if(e.detail===0)$(".current button").focus()};
+ }
+ const r=rows.find(a=>a.method===method), right=rows.find(a=>a.method===$("#right").value);
+ $("#render").src=r.src+(error?"/error.png":"/last.png");
+ $("#truth").src=right?right.src+"/last.png":key+"/"+scene+"/reference.png";
+ const mode=$("#right").value;
+ $("#caption").textContent="Drag the divider to compare the last frame of the first run. Select a method in the table to change the left image.";
+ if(mode==="average"){
+  $("#truth").src="progressive/"+scene+".png";
+  $("#caption").textContent="The right image is a separate FastLight 2 accumulation over 64 frames after warm-up. Its relMSE is "+data.progressive[scene].relmse.toFixed(5)+". Timings and table scores refer to individual frames.";
+ }else if(mode==="weights"){
+  $("#truth").src="progressive/"+scene+"-weight.png";
+  $("#caption").textContent="The right image shows the learned weight assigned to the independent estimate in the final progressive frame. Blue means 0% and gold means 100%.";
+ }
+ $("#legend").innerHTML=error?'Relative RMS &nbsp; 0 <i id="scale"></i> 0.5+':"65,536 spp reference · "+spec.size+" × "+spec.size;
+ $("#csv").href=key+"/results.csv";
+ $("#outcome").replaceChildren();
+ for(const [label,ok] of [["relMSE ≤ 0.02",r.relmse<=.02],["FLIP ≤ 0.10",r.flip<=.1],["≤ 33.33 ms",r.total_ms<=1000/30]]){
+  let el=document.createElement("span");el.textContent=(ok?"Met ":"Missed ")+label;el.classList.toggle("pass",ok);$("#outcome").append(el);
+ }
+ $("#notice").textContent=d.gpu+" · Last "+spec.window+" frames averaged over "+spec.repeats+" runs.";
+ $("#total").textContent=(+r.total_ms).toFixed(2)+" ms";
+ $("#message").textContent=desc[method];
+ $("#bar").replaceChildren();$("#timing").replaceChildren();
+ for(let [k,label,color] of [["trace_other_ms","Tracing and overhead","#b4c5d7"],["training_ms","Training","#eeac65"],["inference_ms","Cache inference","#7ccebe"]]){
+   let div=document.createElement("div");div.style.background=color;div.style.flexGrow=Math.max(0,+r[k]);$("#bar").append(div);
+   let line=document.createElement("div");line.innerHTML='<i style="background:'+color+'"></i>'+label+'<span>'+(+r[k]).toFixed(2)+' ms</span>';$("#timing").append(line);
+ }
+ const v=data.validation, a=v.preview[scene], f=v.fixed[scene];
+ $("#times-title").textContent="Sustained rendering · "+scenes[scene]+" · 512 px";
+ $("#timebody").replaceChildren();
+ for(const arm of ["preview","fixed","pt","qmc","original","nrc"]){
+  const z=data.timed.find(t=>t.scene===scene&&t.method===arm),row=$("#timebody").insertRow();
+  if(arm==="preview")row.className="current";
+  for(let x of [names[arm],z.spp,(+z.rpp).toFixed(1),(+z.total_ms).toFixed(2)+(z.in_budget==="True"?"":" *"),(+z.p95_ms).toFixed(2),(+z.relmse).toFixed(5),(+z.flip).toFixed(4)])row.insertCell().textContent=x;
+ }
+ $("#runs").replaceChildren();
+ for(const [arm,name] of [["preview","FastLight 2"],["fixed","Fixed filter"],["uniform","Uniform mixture"],["no_physics","No physics loss"]]){
+  let row=$("#runs").insertRow(), z=v[arm][scene];
+  for(let x of [name,z.relmse.toFixed(5),z.flip.toFixed(4),z.rpp.toFixed(1)])row.insertCell().textContent=x;
+ }
+ $("#study").textContent=scenes[scene]+" · 100 random starts per method, 8 samples per pixel. Each trial uses frame 16.";
+ const pos=x=>200+370000*x;
+ $("#graph").innerHTML='<path d="M15 31H385" stroke="#555"/><path d="M200 7V50" stroke="#aaa" stroke-dasharray="3 3"/><path d="M'+pos(a.ci95[0])+' 31H'+pos(a.ci95[1])+'" stroke="#7ccebe" stroke-width="5"/><circle fill="#fff" cx="'+pos(a.signed_bias)+'" cy="31" r="5"/><g font-size="12" fill="#b8babd"><text x="15" y="65">−0.0005</text><text x="200" y="65" text-anchor="middle">0</text><text x="385" y="65" text-anchor="end">+0.0005</text></g>';
+ $("#bias").textContent="FastLight 2 averaged "+a.signed_bias.toFixed(6)+" across pixels and RGB. Its 95% interval ["+a.ci95.map(x=>x.toFixed(6)).join(", ")+"] "+(a.includes_zero?"includes":"excludes")+" zero.";
+ const ci=f.preview_minus_relmse_ci95;
+ $("#effect").textContent="Compared with the fixed filter, relMSE was "+Math.abs(100*(a.relmse/f.relmse-1)).toFixed(1)+"% "+(a.relmse<f.relmse?"lower":"higher")+". The paired 95% interval for the difference "+(ci[0]<=0&&ci[1]>=0?"includes":"excludes")+" zero.";
+}
+$("#stage input").oninput=e=>$("#stage").style.setProperty("--x",e.target.value+"%");
+$("#map").onclick=()=>{error=!error;$("#map").setAttribute("aria-pressed",error);update()};
+$("#group").onchange=group;$("#spp").onchange=update;$("#right").onchange=update;
+group();
+</script>
+</html>

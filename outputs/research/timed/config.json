@@ -1,0 +1,17 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "args": {
+    "size": 512,
+    "budget": 33.333333333333336,
+    "name": "timed",
+    "arms": [
+      "preview",
+      "fixed",
+      "pt",
+      "qmc",
+      "nrc",
+      "original"
+    ],
+    "repeats": 3
+  }
+}

@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FastLight · Render comparison</title>
+<style>
+:root{color-scheme:dark;--accent:#ffbf73;--rule:#393b3e;--muted:#b8babd;color:#f0f0ee;background:#171819;font:15px/1.45 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;accent-color:var(--accent);scrollbar-color:#666 #212224}
+*{box-sizing:border-box}
+body{margin:auto;max-width:1240px;padding:0 4vw 36px}
+header,nav,section,footer,.line{display:flex;align-items:center;gap:15px;justify-content:space-between}
+header{padding:20px 0;border-bottom:1px solid var(--rule)}
+h1,h2,p,figure{margin:0}
+h1{font-size:1.32rem;letter-spacing:-.03em;display:flex;align-items:center;gap:10px}
+h2{font-size:1.12rem;font-weight:600}
+small,figcaption,p,footer{color:var(--muted);font-size:.88rem}
+nav{margin:24px 0;justify-content:start;gap:8px}
+button,select{font:inherit;color:inherit;background:#242628;border:1px solid var(--rule);border-radius:6px;cursor:pointer;transition:background .16s}
+button:hover,select:hover{background:#373a3c}
+button:active{background:#494743}
+button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+nav button{display:flex;align-items:center;gap:12px;padding:6px 22px 6px 6px;flex:1;white-space:nowrap;font-weight:500}
+nav img{width:50px;aspect-ratio:1;border-radius:3px}
+nav [aria-pressed=true]{border-color:var(--accent);background:#302a24;color:var(--accent)}
+section{align-items:start;gap:clamp(24px,4vw,62px)}
+figure{flex:1.13;min-width:0}
+aside{flex:1;min-width:0}
+#stage{position:relative;width:100%;aspect-ratio:1;--x:50%;background:#2b2b2b}
+#stage img{width:100%;position:absolute;inset:0;image-rendering:pixelated}
+#render{clip-path:inset(0 calc(100% - var(--x)) 0 0)}
+#stage input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize}
+#stage:focus-within{outline:2px solid var(--accent);outline-offset:4px}
+#split{position:absolute;top:0;bottom:0;width:2px;background:white;left:var(--x);transform:translateX(-50%);box-shadow:0 1px 4px #0006}
+#split svg{position:absolute;top:50%;left:1px;transform:translate(-50%,-50%);filter:drop-shadow(0 2px 3px #0005)}
+figcaption{margin-top:10px}
+.line{margin-bottom:16px}
+label{color:var(--muted);font-size:.88rem}
+select{padding:6px 12px;margin-left:8px;background:#26282a;color:#fff}
+table{border-collapse:collapse;width:100%;text-align:right;font-size:.94rem;white-space:nowrap}
+th,td{border-bottom:1px solid var(--rule);padding:12px 5px}
+th{color:var(--muted);font-weight:400;font-size:.85rem}
+th:first-child,td:first-child{text-align:left;padding-left:10px}
+td:first-child button{border:none;padding:0;background:none;text-align:left}
+tr.current{background:#322c25;color:var(--accent)}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:#303134}
+#detail{border-top:1px solid var(--rule);margin-top:24px;padding-top:18px}
+#bar{display:flex;height:9px;gap:2px;margin:18px 0}
+#timing div{display:flex;align-items:center;margin:8px 0;font-size:.93rem}
+#timing i{width:9px;height:9px;margin-right:10px}
+#timing span{margin-left:auto}
+#message{margin-top:14px}
+#decision{margin:16px 0 0}
+footer{border-top:1px solid var(--rule);margin-top:24px;padding-top:15px;flex-wrap:wrap}
+a{color:var(--accent);text-underline-offset:3px}
+::selection{background:#fcc387;color:#201e1a}
+@media(max-width:940px){section{display:block}figure,aside{max-width:600px;margin:auto}aside{margin-top:26px}nav{display:grid;grid-template-columns:1fr 1fr;max-width:600px;margin:18px auto}nav img{width:36px}}
+@media(max-width:530px){:root{font-size:14px}header{align-items:start;flex-direction:column;gap:6px}nav button{padding:4px;gap:8px;font-size:.91rem}th,td{padding:10px 2px;font-size:.83rem}th:first-child,td:first-child{padding-left:4px}.line{gap:3px}figcaption{font-size:.81rem}select{padding:5px}}
+</style>
+<header><h1><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffbf73" stroke-width="2.4"><path d="M2 21 12 3h10M8 21l7-12h7M15 21l3-6h4"/></svg>FastLight</h1><small id="device"></small></header>
+<nav aria-label="Scene"></nav>
+<main>
+<section>
+<figure>
+<div class="line"><h2 id="title"></h2><small id="reference"></small></div>
+<div id="stage"><img id="truth" alt="Reference image"><img id="render" alt="Selected render">
+<div id="split"><svg width="36" height="36" viewBox="0 0 36 36"><circle cx="18" cy="18" r="17" fill="#fff"/><path d="m14 13-5 5 5 5m8-10 5 5-5 5" stroke="#191919" stroke-width="2" fill="none"/></svg></div>
+<input type="range" min="0" max="100" value="50" aria-label="Reveal selected render on left"></div>
+<figcaption id="caption"></figcaption>
+</figure>
+<aside>
+<div class="line"><h2>Frame comparison</h2><label>Samples / pixel <select id="spp"></select></label></div>
+<table><thead><tr><th>Method</th><th>Rays/px</th><th>ms</th><th>relMSE</th><th>FLIP</th></tr></thead><tbody></tbody></table>
+<p id="decision" aria-live="polite"></p>
+<div id="detail">
+<div class="line"><h2>Frame time</h2><strong id="total"></strong></div>
+<div id="bar"></div><div id="timing"></div>
+<p id="message"></p>
+</div>
+</aside>
+</section>
+<footer><span id="scope"></span><a href="results.csv" download>Download results CSV</a></footer>
+</main>
+<script>
+const data=/*BENCHMARK*/null;
+const cfg=data.config.settings;
+const $=selector=>document.querySelector(selector);
+const names={pt:"Path tracing",nrc:"Standard cache",cv:"Corrected cache",physics:"Physics cache"};
+const desc={pt:"Path tracing with reservoir resampling for direct light. No network runs.",
+nrc:"The cache replaces indirect continuation. This saves rays and can introduce bias.",
+cv:"Independent paths correct the cache estimate. Training uses a two-step bootstrap.",
+physics:"Independent paths correct the cache estimate. Training adds a one-step rendering-equation residual."};
+const scenes={diffuse:"Diffuse room",dynamic:"Light change",glossy:"Glossy room",hidden:"Hidden light"};
+let scene=cfg.scenes[0],method=cfg.methods.includes("physics")?"physics":cfg.methods[0];
+$("#device").textContent=data.config.gpu+"   /   "+cfg.size+" × "+cfg.size+" px";
+$("#reference").textContent="Reference · "+cfg.ref_spp.toLocaleString("en-US")+" spp";
+$("#scope").textContent="Means over the final "+cfg.window+" frames of "+cfg.repeats+" runs. All methods use ReSTIR direct lighting.";
+for(let n of cfg.grid)$("#spp").add(new Option(n,n,false,n===16));
+for(let s of cfg.scenes){
+ let b=document.createElement("button");
+ b.innerHTML='<img alt="" src="'+s+'/reference.png">'+scenes[s];
+ b.onclick=()=>{scene=s;update()};
+ $("nav").append(b);
+}
+$("#stage input").oninput=e=>$("#stage").style.setProperty("--x",e.target.value+"%");
+$("#spp").onchange=update;
+function update(){
+ document.querySelectorAll("nav button").forEach((b,i)=>b.setAttribute("aria-pressed",cfg.scenes[i]===scene));
+ $("#truth").src=scene+"/reference.png";
+ $("#title").textContent=names[method];
+ $("#caption").textContent="Drag to compare the last frame of run 1 (left) with the reference (right).";
+ const rows=data.rows.filter(r=>r.scene===scene&&r.spp===$("#spp").value);
+ $("tbody").replaceChildren();
+ for(let m of cfg.methods){
+  let r=rows.find(a=>a.method===m);
+  if(!r)continue;
+  let tr=$("tbody").insertRow();
+  let b=document.createElement("button");b.textContent=names[m];b.setAttribute("aria-pressed",m===method);
+  tr.insertCell().append(b);
+  for(let key of ["rpp","total_ms","relmse","flip"])tr.insertCell().textContent=(+r[key]).toFixed(key==="rpp"?1:key==="total_ms"?2:4);
+  tr.classList.toggle("current",m===method);
+  tr.onclick=e=>{method=m;update();if(e.detail===0)$(".current button").focus()};
+ }
+ let r=rows.find(a=>a.method===method);
+ $("#render").src=r.src;
+ $("#total").textContent=(+r.total_ms).toFixed(2)+" ms";
+ $("#message").textContent=desc[method];
+ let goals=[+r.relmse<=cfg.relmse,+r.flip<=cfg.flip,+r.total_ms<=cfg.budget];
+ $("#decision").textContent="Provisional targets met   "+goals.filter(Boolean).length+" / 3.   Limits are "+cfg.relmse+" relMSE, "+cfg.flip.toFixed(2)+" FLIP and "+cfg.budget.toFixed(1)+" ms.";
+ $("#bar").replaceChildren();$("#timing").replaceChildren();
+ for(let [k,label,color] of [["trace_other_ms","Tracing and overhead","#b4c5d7"],["training_ms","Training paths and updates","#eeac65"],["inference_ms","Cache inference","#7ccebe"]]){
+   let div=document.createElement("div");div.style.background=color;div.style.flexGrow=Math.max(0,+r[k]);$("#bar").append(div);
+   let line=document.createElement("div");line.innerHTML='<i style="background:'+color+'"></i>'+label+'<span>'+(+r[k]).toFixed(2)+' ms</span>';$("#timing").append(line);
+ }
+}
+update();
+</script></html>

@@ -1,0 +1,7 @@
+cupy-cuda13x==14.2.0
+numpy==2.5.5
+pillow==13.0.0
+scipy==1.18.1
+mitsuba==3.9.1
+flip-evaluator==1.7
+pytest==9.2.0
