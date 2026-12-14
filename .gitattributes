@@ -1,0 +1,5 @@
+# Generated result viewers, renders and data: keep out of GitHub language stats and diffs
+outputs/** linguist-generated
+
+# CUDA headers
+*.cuh linguist-language=Cuda
