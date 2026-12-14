@@ -29,3 +29,6 @@ outputs/*
 # Exclude raw linear float buffers and per-seed archives everywhere
 *.npy
 *.npz
+
+# Blender save backups
+*.blend1

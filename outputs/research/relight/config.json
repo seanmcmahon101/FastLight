@@ -1,0 +1,79 @@
+{
+  "args": {
+    "name": "relight",
+    "size": 128,
+    "spp": 8,
+    "runs": 100,
+    "frames": 24,
+    "switch": 8,
+    "seed": 730000
+  },
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.14.1+cu130",
+  "relight_ramp": {
+    "0": 0.0,
+    "1": 0.5
+  },
+  "variants": {
+    "preview": {
+      "size": 128,
+      "spp": 8,
+      "switch": 12,
+      "batch": 2048,
+      "steps": 3,
+      "penalty": 1.0,
+      "guide": 0.0,
+      "spatial": 0.82,
+      "restir": false,
+      "neural": true,
+      "fused": true,
+      "coefficient": 0.85,
+      "connections": true,
+      "candidates": 12,
+      "adaptive": false,
+      "mixture": true,
+      "variance_loss": 3.0,
+      "change_reset": false
+    },
+    "preview_relight": {
+      "size": 128,
+      "spp": 8,
+      "switch": 12,
+      "batch": 2048,
+      "steps": 3,
+      "penalty": 1.0,
+      "guide": 0.0,
+      "spatial": 0.82,
+      "restir": false,
+      "neural": true,
+      "fused": true,
+      "coefficient": 0.85,
+      "connections": true,
+      "candidates": 12,
+      "adaptive": false,
+      "mixture": true,
+      "variance_loss": 3.0,
+      "change_reset": true
+    },
+    "fixed": {
+      "size": 128,
+      "spp": 8,
+      "switch": 12,
+      "batch": 2048,
+      "steps": 3,
+      "penalty": 1.0,
+      "guide": 0.0,
+      "spatial": 0.82,
+      "restir": false,
+      "neural": false,
+      "fused": true,
+      "coefficient": 0.85,
+      "connections": true,
+      "candidates": 12,
+      "adaptive": false,
+      "mixture": false,
+      "variance_loss": 3.0,
+      "change_reset": false
+    }
+  }
+}

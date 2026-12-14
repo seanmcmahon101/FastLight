@@ -133,9 +133,9 @@ Preserved in full for direct comparison and ablation:
 | **CUDA Kernels** | [transport.cu](transport.cu), [connections.cuh](connections.cuh), [probe.cu](probe.cu), [mixture.cuh](mixture.cuh) | Scene intersection, BSDFs, ReSTIR DI, light-vertex pool & MIS connections, FP16 WMMA MLP, and 8-candidate spatial mixture |
 | **Core Renderers** | [probe.py](probe.py), [engine.py](engine.py), [metrics.py](metrics.py), [flatland.py](flatland.py) | FastLight 2 CUDA-graphed learner/renderer, v1 PyTorch/CuPy renderer, relMSE/FLIP/bias metrics, and 2D exact radiosity testbed |
 | **Interactive UI & Reports** | [live.py](live.py), [FastLight.cmd](FastLight.cmd), [research.html](research.html), [viewer.html](viewer.html), [research_report.py](research_report.py), [report.py](report.py) | Tkinter GPU desktop preview and self-contained offline HTML comparison viewers |
-| **FastLight 2 Studies** | [study.py](study.py), [time_study.py](time_study.py), [showcase.py](showcase.py), [explore.py](explore.py) | Frozen ablation/validation protocols, sustained equal-time calibration, progressive renders, and architecture sweeps |
+| **FastLight 2 Studies** | [study.py](study.py), [time_study.py](time_study.py), [showcase.py](showcase.py), [explore.py](explore.py), [relight_study.py](relight_study.py) | Frozen ablation/validation protocols, sustained equal-time calibration, progressive renders, architecture sweeps, and the paired light-change study |
 | **Original v1 Studies** | [fastlight.py](fastlight.py), [matched.py](matched.py), [bias.py](bias.py), [paired.py](paired.py), [pretrain.py](pretrain.py), [validate_mitsuba.py](validate_mitsuba.py) | Grid benchmarks, equal-time calibration, 100-seed bias/paired tests, H4 pretraining, and independent Mitsuba 3 cross-check |
-| **Tests & Verification** | [test_preview.py](test_preview.py), [test_fastlight.py](test_fastlight.py), [check_live.py](check_live.py), [check_research.py](check_research.py), [check_viewer.py](check_viewer.py), [package_preview.py](package_preview.py) | Tensor Core numerical agreement, unbiasedness, state isolation, UI smoke tests, and release verification |
+| **Tests & Verification** | [test_preview.py](test_preview.py), [test_fastlight.py](test_fastlight.py), [test_relight.py](test_relight.py), [check_live.py](check_live.py), [check_research.py](check_research.py), [check_viewer.py](check_viewer.py), [package_preview.py](package_preview.py) | Tensor Core numerical agreement, unbiasedness, state isolation, UI smoke tests, and release verification |
 | **Curated Results** | [PREVIEW.md](PREVIEW.md), [RESULTS.md](RESULTS.md), `outputs/research/`, `outputs/bench/`, `outputs/mitsuba/` | Full write-ups, interactive HTML viewers, renders, trial CSVs, summary JSONs, and H4 pretrained weights (raw `.npy`/`.npz` buffers excluded from git) |
 
 ---
@@ -157,6 +157,7 @@ $py = ".\.venv\Scripts\python.exe"
 & $py time_study.py --sustained --name sustained
 & $py showcase.py
 & $py research_report.py
+& $py relight_study.py
 ```
 
 ### Original v1 Study
@@ -205,6 +206,7 @@ FastLight 2's controlled ablations reveal exactly where the current architecture
 - **SOTA direction:** Move both neural inference and compact online updates directly into modern graphics/ray-tracing shaders using hardware **Cooperative Vectors** (NVIDIA OptiX 9 `optixCoopVec`, Vulkan `VK_NV_cooperative_vector`, DirectX Linear Algebra) and portable differentiable shading languages like [Slang](https://shader-slang.org/). Fusing neural evaluation directly into wavefront path-tracing kernels removes launch boundaries and memory round-trips, directly addressing the equal-time gap against non-neural filters.
 
 ### 5. Faster Adaptation to Dynamic Lighting & Camera Motion
+- **Status:** The light-change part is now addressed for renderer-signalled changes by the opt-in `Settings(change_reset=True)`. On 100 held-out paired seeds it removes the post-switch deficit against the fixed filter, and it lowers relMSE by 1.3–4.1% against the plain preview on 14 of the 16 frames after a switch ([findings](PREVIEW.md#adapting-to-a-light-change-change_reset-opt-in)). Camera motion and change detection from the image remain open.
 - **Current bottleneck:** After an abrupt lighting switch, FastLight 2's learned mixture weights temporarily lagged behind the fixed spatial filter (`+2.10%` relMSE in the 100-seed paired test) because the previous-frame running mean used as a variance-loss baseline takes several frames to catch up.
 - **SOTA direction:** Add change-point / residual-spike detection to instantaneously reset the running baseline and boost learning rates on disocclusions or light transients, and extend the H4 pretraining experiment ([pretrain.py](pretrain.py)) toward latent-conditioned or meta-learned initializations that generalize across lighting and camera motion.
 

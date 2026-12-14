@@ -54,6 +54,26 @@ The expanded sweep reaches the hidden-light target at 32 spp. There is no corres
 
 The static-scene improvements over the fixed filter have paired 95% intervals excluding zero. The dynamic result is inconclusive. The extra rendering-equation loss has a small effect. Intervals use whole runs, with no correction for multiple comparisons. Bias uses Welch intervals against four independent 65,536 spp reference replicates. All four intervals include zero. Global signed averages can hide opposing local errors. Neither this test nor an algebraic argument guarantees a numerically perfect implementation.
 
+### Adapting to a light change (`change_reset`, opt-in)
+
+The light-change lag above has a concrete cause. The mixture's variance baseline and the path-variance history are running means at rate `1/min(frame + 1, 32)`, so seven frames after the switch they still mostly describe the old light. On the switch frame, Adam's moments and the cached control variate also still reflect the old light. `Settings(change_reset=True)` acts when the lighting state changes (the scheduled switch or the live **Move light** button). It restarts both running means, zeroes Adam's moments and step counts while keeping the weights, and scales the control-variate coefficient by 0 on the switch frame and 0.5 on the next. Each action depends only on earlier frames. A per-frame constant coefficient keeps `E[ctrl]` equal to its analytic integral, so the estimator stays unbiased. The flag costs no rays and is off by default, so every frozen protocol above reproduces bit-for-bit.
+
+[Light-change study](outputs/research/relight/summary.json) ([per-frame CSV](outputs/research/relight/frames.csv), [`relight_study.py`](relight_study.py)): 100 paired seeds, 128 × 128, 8 spp, light change after frame 8, 24 frames. The ramp values were chosen once, before any search, on exploration seeds 519040–519069. This run uses held-out seeds 730000–730099. Cells show paired relMSE change with 95% intervals. Negative means lower error than the second arm.
+
+| Frames after switch | Preview vs fixed | `change_reset` vs fixed | `change_reset` vs preview |
+| ---: | ---: | ---: | ---: |
+| +0 | +3.07% [+1.98, +4.16] | −1.14% [−1.86, −0.43] | −4.09% [−4.61, −3.57] |
+| +1 | +1.74% [+0.81, +2.67] | −0.77% [−1.54, −0.00] | −2.47% [−2.87, −2.06] |
+| +2 | +1.14% [+0.09, +2.20] | +0.97% [−0.14, +2.08] | −0.17% [−0.59, +0.24] |
+| +4 | +1.70% [−0.50, +3.90] | +0.35% [−0.69, +1.38] | −1.33% [−2.65, −0.02] |
+| +7 (validation frame) | +1.02% [−0.26, +2.31] | −0.80% [−1.32, −0.28] | −1.81% [−2.91, −0.71] |
+| +10 | +0.22% [−0.97, +1.41] | −2.34% [−2.81, −1.87] | −2.55% [−3.66, −1.44] |
+| +15 | −1.35% [−1.98, −0.72] | −3.79% [−4.21, −3.37] | −2.47% [−3.07, −1.87] |
+
+![Paired relMSE change against the fixed filter after a light switch](outputs/research/relight/relight.svg)
+
+Without the flag, the preview is significantly worse than the fixed filter for the first three frames after the switch. With it, no frame is significantly worse. It is better on the switch frame and from frame +7 on, and it beats the plain preview at every frame except +2 and +3, where the intervals include zero. Signed-bias Welch intervals for all three arms include zero at +0 and +7 (`plus0` and `plus7` in the summary). Caveats: this is one dynamic room with one kind of change (emitter color and position). The change is signalled by the renderer, not detected from the image. Only equal-ray quality was measured; the flag adds no rays, and its only extra work is a few in-place tensor resets.
+
 ### Sustained performance at 512 × 512
 
 [Sustained results](outputs/research/sustained/results.csv) · [calibration](outputs/research/sustained/calibration.csv) · [first timing run](outputs/research/timed/results.csv) · [fixed 8 spp](outputs/research/detail/results.csv)

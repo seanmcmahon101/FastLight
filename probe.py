@@ -49,6 +49,11 @@ def sequence(count):
     return (samples * 2**32).to(torch.int64).int().cuda()
 
 
+# Control-variate coefficient scale by frames since a lighting change
+# (change_reset only). Chosen once, a priori, then validated on held-out seeds.
+RELIGHT_RAMP = {0: 0.0, 1: 0.5}
+
+
 @dataclass(frozen=True)
 class Settings:
     size: int = 128
@@ -68,6 +73,12 @@ class Settings:
     adaptive: bool = False
     mixture: bool = False
     variance_loss: float = 3.0
+    # When the lighting state changes: restart the per-pixel running means
+    # (mixture variance baseline and path-variance history), zero Adam's
+    # moments, and ramp the control-variate coefficient back in over two
+    # frames. Off by default so every frozen study protocol reproduces
+    # bit-for-bit. See relight_study.py.
+    change_reset: bool = False
 
     def __post_init__(self):
         if not 1 <= self.spp <= 1024 or not 8 <= self.size <= 2048:
@@ -139,6 +150,13 @@ class Learner:
             limit = param.size(1) ** (-0.5)
             param.copy_(torch.empty(param.shape).uniform_(-limit, limit, generator=gen))
             half.copy_(param)
+        self.restart_optimizer()
+
+    @torch.no_grad()
+    def restart_optimizer(self):
+        """Zero Adam moments and step counts in place (the graph keeps their
+        addresses) while keeping the current weights."""
+        for param in self.net.parameters():
             for t in self.opt.state[param].values():
                 if isinstance(t, torch.Tensor):
                     t.zero_()
@@ -242,6 +260,11 @@ class PreviewRenderer:
         if scene not in SCENES:
             raise ValueError(scene)
         self.scene, self.seed, self.frame = scene, seed, 0
+        # Frames since the running means last restarted. Equals self.frame
+        # unless change_reset restarted them after a lighting change.
+        self.age = 0
+        self.last_state = None
+        self.relit = False
         self.previous = {}
         self.history.zero_()
         self.mean.zero_()
@@ -278,6 +301,21 @@ class PreviewRenderer:
 
     def render(self):
         c, p, s = self.c, self.p, self.state
+        if c.change_reset and self.last_state is not None and s != self.last_state:
+            # The old means and Adam moments describe the previous lighting.
+            # Both only shape later weights and never enter this frame's image,
+            # so restarting them depends on history alone and keeps E[image].
+            self.age, self.relit = 0, True
+            if self.learner:
+                self.learner.restart_optimizer()
+        # Running-mean rate: 1, 1/2, ... 1/32 frames after the last restart.
+        eta = 1.0 / min(self.age + 1, 32)
+        coefficient = c.coefficient
+        if self.relit:
+            # On the change frame the cache has only seen the old lighting, so
+            # its control variate adds variance. E[ctrl] equals the analytic
+            # integral, so any per-frame constant coefficient stays unbiased.
+            coefficient *= RELIGHT_RAMP.get(self.age, 1.0)
 
         def seed(domain, offset=0):
             return stream_seed(self.seed, self.frame, domain, offset)
@@ -373,7 +411,7 @@ class PreviewRenderer:
                     jobs,
                     starts,
                     self.history,
-                    1.0 / min(self.frame + 1, 32),
+                    eta,
                 )
                 rays = rays + counts.sum()
                 if c.restir:
@@ -381,7 +419,7 @@ class PreviewRenderer:
                     direct.add_(d.view(ns, p, 3).sum(0))
                     rays = rays + cost
                 if active:
-                    raw.add_(ctrl, alpha=-c.coefficient)
+                    raw.add_(ctrl, alpha=-coefficient)
                 if adapt:
                     call("average", p, raw, starts, acc)
                 else:
@@ -403,11 +441,11 @@ class PreviewRenderer:
                     image,
                     pred,
                     self.integral,
-                    float(c.coefficient) if active else 0.0,
+                    float(coefficient) if active else 0.0,
                     int(active),
                     self.bank,
                     self.mean,
-                    1.0 / min(self.frame + 1, 32),
+                    eta,
                     self.balance,
                 )
             else:
@@ -426,7 +464,7 @@ class PreviewRenderer:
         else:
             image = streams[0]
         if active:
-            image.add_(self.integral, alpha=c.coefficient)
+            image.add_(self.integral, alpha=coefficient)
         if c.restir:
             image.add_(direct, alpha=1.0 / c.spp)
         ev[4].record()
@@ -450,4 +488,6 @@ class PreviewRenderer:
             loss=float(loss),
         )
         self.frame += 1
+        self.age += 1
+        self.last_state = s
         return image.view(c.size, c.size, 3).cpu().numpy(), stats
