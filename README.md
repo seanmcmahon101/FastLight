@@ -61,12 +61,6 @@ Holding camera, light, and continuation random streams identical at 128 × 128, 
 | Glossy | **−5.85%** | **−6.17%** | −0.13% | `−0.000038 [−0.000151, +0.000076]` |
 | Hidden light | **−6.01%** | **−7.41%** | −0.50% | `−0.000114 [−0.000326, +0.000098]` |
 
-**Honest takeaways:**
-- All four global signed-bias intervals include zero against four independent 65,536 spp reference replicates.
-- The largest error reductions come from **bidirectional light-vertex connections** and **two-stream spatial difference sharing**.
-- Learned per-pixel mixture weights significantly improve relMSE on all three static rooms at equal ray count, while a **non-neural fixed spatial filter remains very competitive** at equal wall time (where avoiding neural overhead buys extra samples) and immediately after sudden lighting changes.
-- A state-of-the-art ranking against external production renderers remains unverified; see [PREVIEW.md](PREVIEW.md) for full caveats.
-
 ---
 
 ## Architecture
