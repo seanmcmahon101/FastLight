@@ -18,6 +18,8 @@ ROOMS = {
 }
 MODES = {
     "Research preview": "preview",
+    "FastLight 3": "reconstruct",
+    "FastLight 3 raw": "unfiltered",
     "Preview + ReSTIR DI": "restir",
     "Fixed spatial filter": "fixed",
     "Incident cache": "incident",
@@ -30,7 +32,7 @@ MODES = {
 
 
 class Preview:
-    def __init__(self, root):
+    def __init__(self, root, fastlight3=False):
         self.root = root
         self.running = True
         self.seed = 94
@@ -103,7 +105,11 @@ class Preview:
         self.view = combo(
             "Display", ["Progressive", "Current frame", "Independent weight"]
         )
-        self.view.bind("<<ComboboxSelected>>", lambda e: self.redraw())
+        self.view.bind("<<ComboboxSelected>>", lambda e: self.change_view())
+        if fastlight3:
+            self.mode.set("FastLight 3")
+            self.spp.set("8")
+            self.view.set("Current frame")
         self.warm = tk.BooleanVar(value=False)
         self.use_weights = tk.Checkbutton(
             self.panel,
@@ -135,13 +141,24 @@ class Preview:
         self.reset()
         root.after(60, self.tick)
 
+    def change_view(self):
+        if self.third:
+            # Progressive mode accumulates the two raw streams, not predictions.
+            self.reset()
+        else:
+            self.redraw()
+
     def reset(self, keep=False):
+        self.third = self.mode.get() in ("FastLight 3", "FastLight 3 raw")
+        self.spp["values"] = [4, 6, 8, 12, 16, 24, 32] if self.third else [4, 1, 2, 8, 16, 32]
+        if self.third and int(self.spp.get()) < 4:
+            self.spp.set("8")
         if not keep:
             self.renderer = None
         self.image, self.last, self.count = None, None, 0
         self.running = True
         self.toggle_button.config(text="Pause")
-        self.notice.config(text="")
+        self.notice.config(text="Learned reconstruction" if self.mode.get() == "FastLight 3" else "")
         is_old = self.mode.get() in (
             "Physics cache",
             "Standard cache",
@@ -208,7 +225,14 @@ class Preview:
                     )
                 weights = torch.load(path, weights_only=True)
             method = MODES[self.mode.get()]
-            if method in ("physics", "pt", "nrc", "cv"):
+            if self.third:
+                from fastlight3.preview import Renderer as Third
+
+                self.renderer = Third(
+                    ROOMS[self.room.get()], c.size, c.spp, self.seed,
+                    progressive=self.view.get() == "Progressive", raw=method == "unfiltered"
+                )
+            elif method in ("physics", "pt", "nrc", "cv"):
                 self.renderer = Renderer(
                     ROOMS[self.room.get()], method, c, self.seed, weights
                 )
@@ -217,11 +241,11 @@ class Preview:
 
                 self.renderer = create(method, c.size, c.spp, 0)
                 self.renderer.reset(ROOMS[self.room.get()], self.seed)
-            self.pretrained = weights is not None
+            self.pretrained = weights is not None or method == "reconstruct"
         rgb, self.last = self.renderer.render()
         self.current = rgb
         self.count += 1
-        if self.image is None:
+        if self.image is None or self.third:
             self.image = rgb.astype(np.float64)
         else:
             self.image += (rgb - self.image) / self.count
@@ -286,6 +310,9 @@ class Preview:
 
     def open_report(self):
         path = Path(__file__).resolve().parent / "outputs" / "research" / "index.html"
+        third_report = path.parents[1] / "fastlight3" / "index.html"
+        if self.third and third_report.is_file():
+            path = third_report
         if path.is_file():
             webbrowser.open(path.as_uri())
         else:

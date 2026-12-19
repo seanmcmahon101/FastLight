@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>FastLight 3 · Rendering study</title>
+<style>
+:root{color-scheme:dark;--bg:#141617;--ink:#f4f1e9;--dim:#b1b6b7;--mid:#92999c;--rule:#34393a;--fill:#202425;--amber:#ffc384;--cyan:#8adbc8;--loss:#edab9a;--w:1260px;--edge:clamp(19px,4vw,74px);color:var(--ink);font:16px/1.53 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;scrollbar-color:#525b5e var(--bg);accent-color:var(--amber);background:var(--bg);caret-color:var(--amber)}
+::selection{background:#83512e;color:#fff}
+*{box-sizing:border-box}
+a{color:var(--amber);text-decoration-thickness:1px;text-underline-offset:.24em}
+a:hover{color:#ffe1bb}
+button,input,select{font:inherit;color:inherit}
+button,select{background:none;border:0;cursor:pointer;padding:0}
+button:hover{color:var(--amber)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--amber);outline-offset:4px}
+body,h1,h2,h3,p,figure{margin:0}
+main,header,footer{max-width:calc(var(--w) + var(--edge)*2);padding-inline:var(--edge);margin-inline:auto}
+header>div,.brand,nav,.row,.tabs,.chip,.btn,.tools,.scorecap,.sides,.lens,.track,.pager{display:flex;align-items:center}
+header>div,.row,.scorecap,.sides,.track{justify-content:space-between}
+header>div{min-height:79px;border-bottom:1px solid var(--rule);gap:18px}
+.brand{color:var(--ink);gap:11px;text-decoration:none;font-weight:650;font-size:1.27rem;letter-spacing:-.035em}
+.brand svg{width:36px;height:35px;color:var(--amber)}
+.brand b{font-weight:500;color:var(--amber)}
+nav{gap:clamp(18px,3vw,45px);font-size:.91rem}
+nav a{color:var(--dim);text-decoration:none}
+.btn,.chip{justify-content:center;gap:8px;min-height:36px;border-radius:6px;font-size:.86rem;font-weight:500}
+.btn{border:1px solid #485051;background:#202425;padding:7px 14px}
+.btn:hover,.chip:hover,.chip[aria-pressed=true]{color:var(--ink);background:#333a3b}
+svg.icon{width:18px;height:18px;flex:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none}
+h1,h2,h3{font-weight:550;line-height:1.11;letter-spacing:-.032em;text-wrap:balance}
+h1{font-size:clamp(2.06rem,3.6vw,3.35rem)}
+h2{font-size:clamp(1.65rem,3vw,2.45rem)}
+h3{font-size:1.23rem}
+p{color:var(--dim);max-width:70ch}
+.lead{font-size:1.04rem;line-height:1.6;margin-top:15px}
+main section{scroll-margin-top:16px}
+.track{margin:25px 0 23px;gap:18px}
+.tabs{gap:5px;flex-wrap:wrap}
+.tabs button{color:var(--dim);min-height:38px;padding:7px 16px;font-size:.94rem;border-radius:5px;font-weight:500}
+.tabs button:hover{background:#272c2e;color:var(--ink)}
+.tabs button[aria-pressed=true]{color:#1c1915;background:var(--amber)}
+.tabs button[aria-pressed=true]:hover{background:#ffcf9b}
+.pager{gap:8px;font-size:.87rem;color:var(--dim)}
+.pager span{margin-right:6px;white-space:nowrap}
+.chip{min-width:36px;color:var(--dim);padding:0 8px}
+.workbench{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(365px,1fr);gap:clamp(28px,4vw,68px);align-items:start}
+figure,aside{min-width:0}
+.viewport{position:relative;overflow:hidden;background:#0e1011;display:grid;place-items:center;min-height:240px}
+.picture{position:relative;width:100%;overflow:hidden;isolation:isolate;--cut:50%;--mag:1;--cx:50%;--cy:50%;cursor:ew-resize;touch-action:pan-y}
+.picture.rooms{max-width:clamp(460px,66vh,670px);aspect-ratio:1}
+.picture img{position:absolute;inset:0;width:100%;height:100%;display:block;user-select:none;pointer-events:none;transform-origin:var(--cx) var(--cy);transform:scale(var(--mag))}
+#pane{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#compare{margin:0;width:100%;height:100%;position:absolute;inset:0;opacity:0;cursor:ew-resize;z-index:4;touch-action:pan-y}
+.picture:has(input:focus-visible){outline:3px solid var(--amber);outline-offset:-3px}
+.divider{position:absolute;left:var(--cut);width:2px;background:#fff;top:0;bottom:0;transform:translateX(-1px);pointer-events:none;z-index:2}
+.divider span{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#191b1b;background:var(--ink);width:34px;height:34px;display:grid;place-items:center;border-radius:50%}
+.divider svg{width:21px;height:21px;stroke-width:2}
+.sides{position:absolute;top:14px;left:14px;right:14px;pointer-events:none;gap:4px;z-index:3}
+.sides span{padding:5px 10px;background:#101212df;color:#fff;font-size:.78rem;border-radius:4px;font-weight:500;text-align:center}
+.sides span:last-child{color:var(--amber)}
+.lens{gap:7px}
+.tools{margin:9px 0 16px;justify-content:space-between;gap:15px;color:var(--mid);font-size:.82rem;line-height:1.4}
+.tools button{white-space:nowrap;font-size:.83rem}
+#strip{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+#strip.gallery{grid-template-columns:repeat(9,1fr);gap:7px}
+#strip button{min-width:0;position:relative;text-align:left;color:var(--dim);font-size:.82rem}
+#strip img{display:block;width:100%;aspect-ratio:2.1;object-fit:cover;object-position:center 55%;border-radius:3px;opacity:.7}
+#strip button:hover img,#strip button[aria-pressed=true] img{opacity:1}
+#strip button[aria-pressed=true]{color:var(--amber)}
+#strip button[aria-pressed=true] img{outline:2px solid var(--amber);outline-offset:2px}
+#strip span{display:block;margin-top:6px}
+#strip.gallery img{aspect-ratio:1.16}
+#strip.gallery span{display:none}
+aside{padding-top:clamp(0px,1.5vw,22px)}
+aside p{margin:15px 0 0;font-size:.99rem}
+aside .lab{color:var(--dim);font-size:.84rem}
+.controlpair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:26px}
+select{display:block;max-width:100%;min-width:0;width:100%;padding:10px 8px;border:1px solid #454b4c;background:var(--fill);border-radius:5px;font-size:.91rem}
+select:hover{border-color:#757b7c}
+label{min-width:0}label span{display:block;font-size:.82rem;color:var(--dim);margin-bottom:6px}
+#delta{font-size:1.08rem;color:var(--ink);font-weight:500;line-height:1.48}
+table{font-size:.93rem;border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:10px 12px;white-space:nowrap;border-bottom:1px solid var(--rule);font-weight:400}
+th{color:var(--dim);font-size:.85rem;font-weight:500}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+th:last-child,td:last-child{padding-right:0}
+td:first-child{color:#d9dcdb}
+td.best,.good{color:var(--cyan)}
+.lost{color:var(--loss)}
+#one{margin-top:22px}
+#one th,#one td{padding:10px 4px}
+#one th:first-child,#one td:first-child{padding-left:0}
+#one th:last-child,#one td:last-child{padding-right:0}
+#one th{font-size:.8rem}
+#one tr:last-child td{border-bottom:0}
+#one td:last-child,#one th:last-child{color:var(--amber)}
+aside .note,.note{color:#a6adaf;font-size:.86rem;line-height:1.54;margin-top:14px}
+.fold{border-top:1px solid var(--rule);margin-top:clamp(48px,6vw,84px);padding-top:37px}
+.grid{display:grid;grid-template-columns:minmax(0,.72fr) minmax(0,1.28fr);gap:6%}
+.prose p+p{margin-top:14px}
+.scroll{max-width:100%;overflow-x:auto;padding-bottom:8px}
+.scorecap{gap:16px;margin:34px 0 12px;flex-wrap:wrap}
+.scorecap select{max-width:max-content;min-width:136px}
+.chart{padding:7px 0 16px;margin-top:4px}
+.ciRow{display:grid;grid-template-columns:145px 1fr 86px;align-items:center;gap:12px;font-size:.88rem;min-height:37px}
+.ciRow>span:last-child{text-align:right}
+.ci{height:9px;background:#24292a;position:relative}
+.ci i,.ci b,.ci em{top:50%;position:absolute;display:block;transform:translate(-50%,-50%)}
+.ci i{height:21px;width:1px;background:#747b7c}
+.ci b{height:3px;border-radius:2px;background:currentColor}
+.ci em{height:10px;width:10px;border-radius:50%;background:currentColor}
+.legend{display:flex;justify-content:space-between;color:var(--dim);font-size:.8rem}
+.link{border-bottom:1px dotted #73797b}
+tfoot td{font-weight:600}
+details{border-bottom:1px solid var(--rule);padding:17px 0}
+details p{margin:11px 0 7px}
+summary{cursor:pointer;font-size:1.02rem;font-weight:500}
+summary:hover{color:var(--amber)}
+summary::marker{color:var(--amber)}
+footer p{font-size:.84rem;max-width:95ch;margin:10px 0}
+footer{padding-block:40px 58px}
+footer .brand{font-size:1rem}
+#warning{color:var(--loss);padding:14px 0}
+[hidden]{display:none!important}
+@media(max-width:960px){.workbench{grid-template-columns:minmax(0,1fr) minmax(315px,.87fr);gap:25px}.grid{grid-template-columns:1fr;gap:25px}.picture.rooms{max-width:100%}aside{padding-top:0}.controlpair{gap:7px;margin-top:19px}aside p{font-size:.94rem}.tools>span{display:none}.tools{justify-content:center}.scorecap{margin-top:23px}}
+@media(max-width:780px){.workbench{display:flex;flex-direction:column;align-items:stretch;gap:30px}.picture.rooms{max-width:min(100%,530px)}.track{margin:19px 0}.tabs button{padding:8px 10px;font-size:.86rem}.pager span{display:none}.tools>span{display:inline}.tools{justify-content:space-between}aside{max-width:100%}header>div{gap:12px;min-height:65px}nav{display:none}.brand{font-size:1.16rem}.grid{gap:20px}.fold{margin-top:42px;padding-top:27px}.ciRow{grid-template-columns:112px 1fr 65px;font-size:.79rem}.btn{padding:7px 10px}.sides{top:10px;right:10px;left:10px}.sides span{font-size:.72rem;padding:5px 7px}}
+@media(max-width:520px){.tabs{gap:3px}.tabs button{font-size:.8rem;padding:7px 8px}.track{gap:4px}.pager{gap:0}.pager button{min-width:28px;padding:4px}.controlpair{gap:10px}#one{margin-top:15px}.viewport{min-height:0}#strip{gap:8px}#strip.gallery{grid-template-columns:repeat(5,1fr);row-gap:10px}#strip.gallery img{aspect-ratio:1.5}.tools{gap:4px}.tools>span{font-size:.77rem}.tools button{font-size:.78rem}.tools .icon{display:none}.lens{gap:0}.brand svg{width:28px}.btn span{display:none}.btn{padding:7px 10px}#strip span{font-size:.75rem}.scorecap{align-items:stretch}.scorecap select{max-width:100%}.scorecap label{flex:1}.sides span{max-width:49%}}
+</style></head>
+<body>
+<header><div>
+<a class="brand" href="#top"><svg role="img" aria-label="FastLight" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M2 8h14l6 10h16M2 20h10l6 10h10M19 8h11l6 10M8 30h4"/></svg><span>FastLight <b>3</b></span></a>
+<nav aria-label="Study"><a href="#top">Compare</a><a href="#evidence">Gallery results</a><a href="#speed">Performance</a><a href="#methods">Method</a></nav>
+<button class="btn" id="download" title="Download every trial for the selected set"><svg class="icon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>Export<span>trials</span> CSV</button>
+</div></header>
+<main>
+<section aria-label="Interactive comparison">
+<div class="track"><div class="tabs" role="group" aria-label="Experiment"><button data-set="rooms">Four rooms</button><button data-set="192">192 spp</button><button data-set="48">48 spp</button></div>
+<div class="pager"><span id="page"></span><button class="chip" id="prev" aria-label="Previous scene"><svg class="icon" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button><button class="chip" id="next" aria-label="Next scene"><svg class="icon" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button></div></div>
+<div class="workbench">
+<figure>
+<div class="viewport"><div class="picture rooms" id="picture">
+<img id="after" alt=""><div id="pane"><img id="before" alt=""></div>
+<div class="sides"><span id="leftname"></span><span id="rightname"></span></div>
+<div class="divider"><span><svg class="icon" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5"/></svg></span></div>
+<input id="compare" type="range" min="0" max="100" value="48" step=".1" aria-label="Share of the left image. Drag or use the arrow keys">
+</div></div>
+<div id="warning" hidden>An image did not load. Open the single-file report or keep the images with the viewer.</div>
+<figcaption class="tools"><span>Drag to compare</span><div class="lens">
+<button class="chip" id="zoom" aria-pressed="false"><svg class="icon" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6M10 7v6M7 10h6"/></svg><span>2× zoom</span></button>
+<button class="chip" id="truth" aria-pressed="false"><svg class="icon" viewBox="0 0 24 24"><path d="M2 12q10-15 20 0-10 15-20 0Z"/><circle cx="12" cy="12" r="3.2"/></svg>Reference</button>
+</div></figcaption>
+<div id="strip" aria-label="Select a scene"></div>
+</figure>
+<aside><h1 id="title"></h1><p id="description"></p>
+<div class="controlpair"><label><span>Left image</span><select id="left"></select></label><label><span>Right image</span><select id="right"></select></label></div>
+<table id="one" aria-label="Scene metrics"></table>
+<p id="delta" aria-live="polite"></p><p class="note" id="sample"></p>
+</aside></div>
+</section>
+<section class="fold" id="evidence">
+<div class="grid"><div class="prose">
+<h2>Nine unseen scenes</h2>
+<p class="lead" id="result"></p>
+<p id="other"></p>
+<p class="note">Both FastLight models use only current-frame RGB samples in this comparison. Lower scores are better. A ratio of 1 means a tie.</p>
+</div><div>
+<div class="row"><h3>Quality relative to each method</h3></div>
+<div class="chart" id="chart"></div>
+<p class="note" id="chartnote"></p>
+</div></div>
+<div class="scorecap"><div class="tabs" role="group" aria-label="Gallery budget"><button data-budget="192">192 spp</button><button data-budget="48">48 spp</button></div>
+<div class="tabs" role="group" aria-label="Gallery metric"><button data-metric="relmse">Relative MSE</button><button data-metric="flip">LDR-FLIP</button><button data-metric="mae">MAE</button></div></div>
+<div class="scroll" tabindex="0" role="region" aria-label="Scores by scene"><table id="all"></table></div>
+<p class="note">Select a scene name to open its comparison. The best score in each row is highlighted. “Independent” gives OIDN the full sample budget with independent paths. “Mixed” gives it the same average of independent and shared samples as FastLight.</p>
+</section>
+<section class="fold" id="speed">
+<div class="grid"><div class="prose">
+<h2>Four rooms at 8 spp</h2><p class="lead" id="roomsummary"></p>
+<p>FastLight 3 Live uses a smaller pool of light paths and a surface-aware filter. The matched run reuses FastLight 2’s original path kernel and light pool. The RGB-only run also removes the surface fit.</p>
+<p class="note">Each room has five fresh runs of 24 frames. Means and 95th percentiles use frames 17–24. GPU rendering and reconstruction are included. Setup, readback, scoring and display are excluded.</p>
+</div><div>
+<label><span>Renderer</span><select id="roommethod"></select></label>
+<div class="scroll" tabindex="0" role="region" aria-label="Full renderer measurements"><table id="roomtable"></table></div>
+<p class="note">The project targets a mean of 33.33 ms, relative MSE ≤ 0.02 and FLIP ≤ 0.10 at 512 × 512. Individual frames can exceed the time budget.</p>
+</div></div>
+<div class="grid" style="margin-top:40px"><div class="prose">
+<h3>Post-processing at 1280 × 720</h3>
+<p id="timingtext"></p>
+<p class="note">Device-resident inputs, warmed implementations and shuffled calls. The test uses the two published IICV examples. They have no supplied reference in the code release and do not enter the accuracy results.</p>
+</div><div class="scroll" tabindex="0" role="region" aria-label="Post-processing time"><table id="timing"></table></div></div>
+</section>
+<section class="fold" id="methods">
+<div class="grid"><div class="prose">
+<h2>What the samples tell us</h2>
+<p class="lead">Two pixels can look alike by chance. If their brightness also changes together when given the same random directions, they offer better evidence that they share lighting detail.</p>
+<p>One stream uses independent paths at every pixel. In a second stream, each group of paths shares random numbers across the image. FastLight measures how the response of each pixel agrees with its neighbors, then learns how much of each local estimate to trust.</p>
+</div><div>
+<details open><summary>What keeps the estimate tied to the samples?</summary>
+<p>The network predicts how to combine eight estimates and adjust the detail. The result must stay near the mean of the two streams. Its allowed deviation in each color channel is half their absolute difference plus the local 5 × 5 average of that difference.</p>
+<p>The interval collapses as both estimates converge. At finite sample counts the reconstruction is biased. The viewer also offers raw path samples, and progressive mode accumulates the samples before reconstruction.</p></details>
+<details><summary>What did the control models learn?</summary><p id="ablation"></p></details>
+<details><summary>How were the gallery images generated?</summary><p>Nine gallery scenes were used to train the released models. Two others were used for validation. The nine test scenes use a Mitsuba 3 surface integrator with a depth limit of eight or the scene limit if lower. Each reference averages two independent 16,384 spp images. No frame history or geometry buffers enter the gallery reconstruction.</p>
+<p>The 192 spp test splits 96 independent samples and twelve shared groups of eight. The 48 spp test splits 24 independent samples and twelve shared pairs. IDUW gets four sub-images per stream, with the same paths.</p></details>
+<details><summary>How should I interpret the scores?</summary><p>Relative MSE averages squared linear RGB errors divided by the squared reference channel plus 0.01. MAE is mean absolute linear error. FLIP compares displayed images after the same exposure curve and sRGB encoding. A win on one metric can be a loss on another.</p>
+<p>Each scene counts once after averaging trials. Ratios use a geometric mean. Intervals resample the nine paired scene scores 20,000 times. Only the 192 spp relative MSE comparison against IICV was designated as primary. Other comparisons are exploratory.</p></details>
+<details><summary>What remains untested?</summary><p>The gallery is small. This run covers surface paths on one GPU. It does not measure moving cameras, temporal flicker, production scenes, volumetric effects or denoisers with auxiliary buffers. A different renderer or reference exposure can change the ranking.</p></details>
+</div></div></section>
+</main>
+<footer>
+<div class="brand">FastLight <b>3</b></div>
+<p>Rendering study on an NVIDIA RTX 4060. The comparison uses the authors’ kernels for <a href="https://cglab.gist.ac.kr/siga25iicv/">IICV</a> and <a href="https://cglab.gist.ac.kr/siga23iduw/">IDUW</a>, plus <a href="https://www.openimagedenoise.org/">Intel Open Image Denoise</a> in CUDA HDR high quality, color only.</p>
+<p id="credits"></p>
+</footer>
+<script>
+'use strict';
+const data=/*EXPERIMENT*/;
+const $=id=>document.getElementById(id),sets=data.experiments,names=data.names;
+let set='rooms',scene='hidden',budget='192',metric='relmse',ref=false,zoom=false;
+const describe={hidden:'A baffle blocks the ceiling light. Look at the reflected color below it and the contact shadows under the spheres.',glossy:'Reflections carry light across three curved surfaces. Compare the highlight edges and the reflection in the floor.',diffuse:'A warm area light illuminates the room. Inspect the soft shadow boundaries and color reflected between the walls.',dynamic:'The warm light moves and turns blue after frame 12. This frame uses the new light position and color.'};
+const labels={relmse:'Relative MSE',flip:'LDR-FLIP',mae:'Mean absolute error',ms:'Mean time',rpp:'Rays / pixel',mse:'Mean squared error',p95:'95th percentile'};
+const small={quality:'Quality',live:'Live',v2:'FastLight 2',rgb:'RGB only',matched:'Matched',pt:'PT',mix:'Mixed mean',iicv:'IICV',iduw:'IDUW',oidn_pt:'OIDN · PT',oidn_mix:'OIDN · mix',reference:'Reference',means:'Two means',moments:'Moments'};
+const formatting=(n,m)=>m==='rpp'?n.toFixed(1):m==='ms'||m==='p95'?n.toFixed(2)+' ms':m==='relmse'||m==='mae'||m==='mse'?n.toFixed(5):n.toFixed(4);
+const f=(x,d=1)=>x.toFixed(d);
+function effect(t){return f(Math.abs(1-t)*100)+'% '+(t>1?'higher':'lower')}
+const sign=(num)=>num<=1?'good':'lost';
+function selectOptions(id,modes,value) {
+  $(id).replaceChildren(...modes.map(k=>new Option(names[k],k)));
+  $(id).value=value;
+}
+function buttons(attr,key){
+  document.querySelectorAll('[data-'+attr+']').forEach(b=>b.setAttribute('aria-pressed',b.dataset[attr]===key))
+}
+function table(id,heads,rows){
+  $(id).innerHTML='<thead><tr>'+heads.map(n=>'<th scope="col">'+n+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(t=>'<td>'+t+'</td>').join('')+'</tr>').join('')+'</tbody>';
+}
+function sceneStrip(){
+  const d=sets[set];
+  const buttons=d.scenes.map((n,i)=>{
+    let b=document.createElement('button'),img=document.createElement('img'),label=document.createElement('span');
+    img.src=d.images[n].reference;img.alt='';b.title=data.scenes[n];label.textContent=b.title;
+    b.setAttribute('aria-label',b.title);b.setAttribute('aria-pressed',n===scene);b.append(img,label);
+    b.onclick=()=>{scene=n;showScene();};return b;
+  });
+  $('strip').classList.toggle('gallery',set!=='rooms');$('strip').replaceChildren(...buttons)
+}
+function changeSet(id,n){
+  set=id;let d=sets[id];scene=n||d.scenes[0];
+  const room=id==='rooms',modes=[...d.methods,'reference'];
+  selectOptions('left',modes,room?'v2':'iicv');
+  selectOptions('right',modes,room?'live':'quality');
+  buttons('set',id);sceneStrip();showScene();
+  if(!room){budget=id;results()}
+}
+function move(direction){
+  const a=sets[set].scenes;scene=a[(a.indexOf(scene)+direction+a.length)%a.length];showScene();
+}
+function showScene(){
+  const d=sets[set],room=set==='rooms',n=d.scenes.indexOf(scene);
+  $('page').textContent=(n+1)+' / '+d.scenes.length;
+  $('title').textContent=data.scenes[scene];
+  Array.from($('strip').children).forEach((el,i)=>el.setAttribute('aria-pressed',i===n));
+  $('picture').classList.toggle('rooms',room);
+  let source=d.images[scene].reference;
+  const r=new Image();
+  r.onload=()=>{if(source!==sets[set].images[scene].reference)return;
+    $('picture').style.aspectRatio=r.width+' / '+r.height;
+    $('picture').style.maxWidth=room?'':'min(100%, '+Math.round(585*r.width/r.height)+'px)';
+    $('sample').textContent=r.width+' × '+r.height+' · '+ (room?
+      'Images show frame 17 of the first run. Scores average 40 single frames. The reference uses 65,536 samples per pixel.':
+      'Images show trial 1. Scores average '+(set==='192'?12:6)+' trials against an independent 32,768 spp reference.')};
+  r.src=source;
+  $('description').textContent=room?describe[scene]:
+    'Each method gets '+set+' camera samples per pixel. FastLight and IICV see the same paths. The independent OIDN control spends all of its samples on independent paths.';
+  setZoom(false);ref=false;update();
+}
+function update(){
+  const d=sets[set],room=set==='rooms',l=$('left').value,r=ref?'reference':$('right').value;
+  $('warning').hidden=true;
+  $('truth').setAttribute('aria-pressed',ref);
+  $('before').src=d.images[scene][l];$('after').src=d.images[scene][r];
+  $('before').alt=data.scenes[scene]+' with '+names[l];$('after').alt=data.scenes[scene]+' with '+names[r];
+  $('leftname').textContent=names[l];$('rightname').textContent=names[r];
+  $('compare').setAttribute('aria-label','Share of '+names[l]+' on the left, '+names[r]+' on the right');
+  const metrics=room?['relmse','flip','ms','rpp']:['relmse','flip','mae','mse'];
+  const a=d.means[scene][l],b=d.means[scene][r];
+  table('one',['Metric',small[l],small[r]],metrics.map(m=>[labels[m],a?formatting(a[m],m):'—',b?formatting(b[m],m):'—']));
+  if(l===r)$('delta').textContent='Both sides show the same image.';
+  else if(a&&b)$('delta').textContent='The right image has '+effect(b.relmse/a.relmse)+' relative MSE and '+effect(b.flip/a.flip)+' FLIP on this scene.';
+  else $('delta').textContent='The reference uses many more samples to estimate the target lighting. It still contains a little noise.';
+}
+function setZoom(v){zoom=v;$('picture').style.setProperty('--mag',v?2:1);$('zoom').setAttribute('aria-pressed',v);$('picture').style.setProperty('--cx','50%');$('picture').style.setProperty('--cy','50%')}
+function results(){
+  buttons('metric',metric);buttons('budget',budget);
+  let d=sets[budget],ratios=d.ratios.quality,p=ratios.iicv[metric],o=ratios.oidn_pt[metric],m=labels[metric].toLowerCase();
+  if(metric==='flip')m='LDR-FLIP';if(metric==='relmse')m='relative MSE';
+  $('result').textContent='At '+budget+' spp, FastLight 3 Quality scored '+effect(p.ratio)+' '+m+' than IICV across the nine scenes. It won '+p.wins+' of 9. The paired 95% interval for the error ratio is '+f(p.lo,3)+' to '+f(p.hi,3)+'.';
+  $('other').textContent='Against OIDN on fully independent paths, FastLight scored '+effect(o.ratio)+' '+m+' and won '+o.wins+' of 9 scenes. '+(budget==='192'?'This was the main sample budget.':'This is a lower-budget stress test of the same weights.');
+  const methods=['iicv','iduw','oidn_pt','oidn_mix','live','means','moments'];
+  const upper=Math.max(1.25,...methods.map(k=>ratios[k][metric].hi))*1.04;
+  const x=n=>100*n/upper+'%';
+  $('chart').innerHTML=methods.map(k=>{
+    let t=ratios[k][metric];
+    return '<div class="ciRow" title="95% interval '+f(t.lo,3)+' to '+f(t.hi,3)+'"><span>'+small[k]+'</span><div class="ci '+sign(t.ratio)+'"><i style="left:'+x(1)+'"></i><b style="left:'+x(.5*(t.lo+t.hi))+';width:'+x(t.hi-t.lo)+'"></b><em style="left:'+x(t.ratio)+'"></em></div><span>'+f(t.ratio,3)+'×</span></div>'
+  }).join('');
+  $('chartnote').textContent='Each dot shows the geometric mean error ratio. Lines show 95% scene bootstrap intervals. Left of the vertical mark favors FastLight 3 Quality.';
+  const cols=['quality','iicv','iduw','oidn_pt','oidn_mix','live','pt','mix'];
+  table('all',['Scene',...cols.map(k=>small[k])],d.scenes.map(n=>{
+    let s=d.means[n],best=Math.min(...cols.map(k=>s[k][metric]));
+    return ['<button class="link" data-scene="'+n+'">'+data.scenes[n]+'</button>',...cols.map(k=>{
+      let value=s[k][metric];return value===best?'<strong class="good">'+formatting(value,metric)+'</strong>':formatting(value,metric)
+    })]
+  }));
+  document.querySelectorAll('[data-scene]').forEach(b=>b.onclick=()=>{changeSet(budget,b.dataset.scene);window.scrollTo(0,0);$('compare').focus({preventScroll:true})});
+  $('ablation').textContent='At '+budget+' spp, Quality had '+effect(ratios.means[metric].ratio)+' '+m+' than a retrained two-mean network with box filters. It had '+effect(ratios.moments[metric].ratio)+' '+m+' than the retrained model that kept per-pixel statistics but removed the alignment between neighboring response vectors. These differences are specific to this set of scenes and this training recipe.';
+}
+function rooms(){
+  let d=sets.rooms,k=$('roommethod').value,s=d.means;
+  let pass=d.scenes.filter(n=>s[n].live.pass).length;
+  $('roomsummary').textContent='FastLight 3 Live met the frame-time and both image targets in '+pass+' of the four rooms. In hidden light it reduced relative MSE by '+f(100*(1-s.hidden.live.relmse/s.hidden.v2.relmse))+'% against FastLight 2.';
+  table('roomtable',['Scene','Mean','p95','Rel. MSE','FLIP','Rays / px'],d.scenes.map(n=>[data.scenes[n],...['ms','p95','relmse','flip','rpp'].map(m=>formatting(s[n][k][m],m))]));
+}
+function timing(){
+  const t=data.timing;
+  $('timingtext').textContent='Each method ran '+t.trials_per_scene+' times per input on the '+t.gpu+'. These times cover only reconstruction. IICV receives its precomputed mean and packed inputs. OIDN receives an averaged RGB image.';
+  table('timing',['Method','Median','Mean','p95'],Object.entries(t.cases.pooled).map(([k,r])=>[names[k],...[r.median,r.mean,r.p95].map(n=>f(n,2)+' ms')]))
+}
+for(const id of ['before','after'])$(id).onerror=()=>{$('warning').hidden=false};
+document.querySelectorAll('[data-set]').forEach(b=>b.onclick=()=>changeSet(b.dataset.set));
+document.querySelectorAll('[data-budget]').forEach(b=>b.onclick=()=>{budget=b.dataset.budget;results()});
+document.querySelectorAll('[data-metric]').forEach(b=>b.onclick=()=>{metric=b.dataset.metric;results()});
+for(const id of ['left','right'])$(id).onchange=()=>{ref=false;update()};
+$('prev').onclick=()=>move(-1);$('next').onclick=()=>move(1);
+$('truth').onclick=()=>{ref=!ref;update()};
+$('zoom').onclick=()=>setZoom(!zoom);
+$('compare').oninput=e=>{$('picture').style.setProperty('--cut',e.target.value+'%');e.target.setAttribute('aria-valuetext',Math.round(e.target.value)+'% left')};
+$('picture').onpointermove=e=>{
+  if(!zoom||e.buttons)return;
+  let r=e.currentTarget.getBoundingClientRect();
+  e.currentTarget.style.setProperty('--cx',100*(e.clientX-r.x)/r.width+'%');
+  e.currentTarget.style.setProperty('--cy',100*(e.clientY-r.y)/r.height+'%');
+};
+$('roommethod').onchange=rooms;
+$('download').onclick=()=>{
+  let a=document.createElement('a');
+  let file=new Blob([sets[set].csv],{type:'text/csv;charset=utf-8'});
+  a.href=URL.createObjectURL(file);a.download='fastlight3-'+set+'-trials.csv';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1500)
+};
+$('credits').innerHTML='Gallery renders from <a href="https://mitsuba.readthedocs.io/en/latest/src/gallery.html">Mitsuba 3</a> and <a href="https://benedikt-bitterli.me/resources/">Benedikt Bitterli’s Rendering Resources</a>. Scene artists include Mareck, SlykDrako, Wig42, Jay-Artist and Benedikt Bitterli. Mitsuba 3 conversions by Sébastien Speierer.';
+selectOptions('roommethod',sets.rooms.methods,'live');
+changeSet('rooms');results();rooms();timing();
+</script></body></html>
