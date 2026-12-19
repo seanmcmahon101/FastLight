@@ -1,0 +1,35 @@
+{
+  "scene": "scene3",
+  "blend_file": "scene3_golden_hour.blend",
+  "spp": 512,
+  "denoiser": "OPENIMAGEDENOISE",
+  "device": "OPTIX (NVIDIA GeForce RTX 4060)",
+  "display_device": "sRGB",
+  "view_transform": "AgX",
+  "look": "AgX - Medium High Contrast",
+  "exposure": -1.350000023841858,
+  "camera_name": "HeroCam3",
+  "camera_location": [
+    -1.649999976158142,
+    -3.0999999046325684,
+    1.3799999952316284
+  ],
+  "render_seconds": {
+    "720p": 8.56,
+    "1080p": 19.49
+  },
+  "outputs": {
+    "720p": {
+      "linear": "ref_linear_720p.npy",
+      "agx": "ref_agx_720p.png"
+    },
+    "1080p": {
+      "linear": "ref_linear_1080p.npy",
+      "agx": "ref_agx_1080p.png"
+    },
+    "default": {
+      "linear": "ref_linear.npy",
+      "agx": "ref_agx.png"
+    }
+  }
+}
