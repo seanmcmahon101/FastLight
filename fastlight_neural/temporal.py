@@ -27,6 +27,7 @@ def get_temporal_module() -> Any:
         for p in (
             _RT_KERNELS_DIR / "bvh_kernels.cuh",
             _RT_KERNELS_DIR / "bsdf_kernels.cuh",
+            _RT_KERNELS_DIR / "ggx_ms_table.cuh",
             _RT_KERNELS_DIR / "sky_kernels.cuh",
             _NEURAL_KERNELS_DIR / "temporal_kernels.cuh",
         ):

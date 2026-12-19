@@ -514,6 +514,8 @@ class FastLightHashGridNIRC(nn.Module):
         beta_weight: torch.Tensor | None = None,
         bounds_bytes: bytes | None = None,
         sample_weight: torch.Tensor | None = None,
+        huber_beta: float = 8.0,
+        td_weight: float = 0.35,
     ) -> torch.Tensor:
         """Compute unbiased relative-L2 linear-space loss over log1p-compressed NIRC predictions + 1-step Bellman residual.
 
@@ -539,7 +541,7 @@ class FastLightHashGridNIRC(nn.Module):
         pred_lin = torch.sign(pred_log) * torch.expm1(torch.abs(pred_log))
         tgt_c = target_rad.clamp(0.0, 1e3)
         scale = pred_lin.detach().clamp_min(0.0) + 0.15
-        loss_path = 8.0 * reduce(F.smooth_l1_loss(pred_lin / scale, tgt_c / scale, beta=8.0, reduction="none"))
+        loss_path = 8.0 * reduce(F.smooth_l1_loss(pred_lin / scale, tgt_c / scale, beta=huber_beta, reduction="none"))
 
         # Train guiding logit to approximate log1p luminance of incoming radiance
         tgt_lum = 0.2126 * tgt_c[:, 0] + 0.7152 * tgt_c[:, 1] + 0.0722 * tgt_c[:, 2]
@@ -557,13 +559,14 @@ class FastLightHashGridNIRC(nn.Module):
             and next_valid is not None
             and immediate_rad is not None
             and beta_weight is not None
+            and td_weight > 0.0
         ):
             with torch.no_grad():
                 n_out = self.forward(next_pos, next_wo, next_ns, next_roughness, aabb_min, aabb_max, bounds_bytes=bounds_bytes)
                 n_cells = n_out.view(-1, NIRC_NUM_CELLS, 4)[..., :3]
                 n_irrad = expm1_signed(n_cells).clamp_min(0.0).mean(dim=1)
                 rhs_rad = (immediate_rad + beta_weight * n_irrad * next_valid.unsqueeze(-1).to(torch.float32)).clamp(0.0, 1e3)
-            loss = loss + 0.35 * 8.0 * reduce(F.smooth_l1_loss(pred_lin / scale, rhs_rad / scale, beta=8.0, reduction="none"))
+            loss = loss + td_weight * 8.0 * reduce(F.smooth_l1_loss(pred_lin / scale, rhs_rad / scale, beta=huber_beta, reduction="none"))
 
         return loss
 

@@ -3,6 +3,50 @@
 
 #include "bvh_kernels.cuh"
 #include "sky_kernels.cuh"
+#include "ggx_ms_table.cuh"
+
+// Optional multiple-scattering compensation for the GGX specular lobe, set per module from the host
+// (NeuralConfig.ms_ggx, headtohead/pt_cycles.py --ms). 0, the default, keeps single-scatter GGX.
+__constant__ int fl_ms_enable = 0;
+// Optional Principled-style diffuse attenuation (NeuralConfig.diel_diffuse, pt_cycles.py --dd). Cycles attenuates
+// the diffuse base under the dielectric specular layer only (svm closure.h: closure_layering_weight); the
+// metallic part of a mixed material has no diffuse. 0, the default, attenuates diffuse by the
+// metallic-mixed Fresnel. 1 uses min(f0, 0.04) per channel: unchanged for dielectrics with IOR up to 1.5,
+// and the dielectric layer's F0 (IOR 1.5) for partly metallic materials.
+__constant__ int fl_diel_diff_enable = 0;
+// Optional Cycles soft-falloff point lamps (NeuralConfig.soft_falloff, pt_cycles.py --sf). Blender 4+/5 point
+// lamps default to "Soft Falloff" (LA_USE_SOFT_FALLOFF), for which Cycles sets is_sphere = false and samples a disk
+// of the lamp's radius facing the shading point (kernel/light/point.h), with the sphere's radiance
+// P / (4 pi^2 r^2) and no emitter cosine. 0, the default, samples a sphere of that radius.
+__constant__ int fl_soft_falloff_enable = 0;
+// Optional Cycles "Filter Glossy" (NeuralConfig.filter_glossy, pt_cycles.py --fg): Cycles' default blur_glossy = 1.0
+// (kernel filter_glossy = 1/1.0) widens every microfacet closure at a vertex reached by a ray whose smallest
+// sampling pdf so far, min_ray_pdf, is below 1: alpha = max(alpha, 0.5 sqrt(1 - min_ray_pdf))
+// (integrator/surface_shader.h, bsdf_microfacet_blur). Camera rays do not count. 0, the default, never blurs.
+__constant__ int fl_filter_glossy_enable = 0;
+
+FL_DEVICE float3 fl_diffuse_f0(float3 f0) {
+    if (!fl_diel_diff_enable) return f0;
+    return make_float3(fminf(f0.x, 0.04f), fminf(f0.y, 0.04f), fminf(f0.z, 0.04f));
+}
+
+// Optional Principled-style layering weight (NeuralConfig.diel_layer, pt_cycles.py --dl). Cycles scales the diffuse
+// base by 1 - E_spec(mu_o), the directional albedo of the dielectric specular layer at the view direction
+// (svm closure.h: closure_layering_weight), so a glossy dielectric seen at a grazing angle has much less diffuse.
+// 0, the default, attenuates the diffuse lobe per light direction by 1 - F(v.h) instead, which stays near 1 at grazing
+// view for most light directions (r02's pool: about 1.5x too much diffuse at 80 degrees).
+__constant__ int fl_diel_layer_enable = 0;
+
+// Directional albedo of a GGX layer with Schlick Fresnel, Karis' analytic fit of the split-sum table
+// (perceptual roughness, as Blender's). Returned per channel, to be used as F in (1 - F) * diffuse.
+FL_DEVICE float3 fl_diel_layer_E(float3 f0, float roughness, float NdotV) {
+    float r = fminf(fmaxf(roughness, 0.0f), 1.0f);
+    float rx = 1.0f - r, ry = 0.0425f - 0.0275f * r, rz = 1.04f - 0.572f * r, rw = -0.04f + 0.022f * r;
+    float a004 = fminf(rx * rx, exp2f(-9.28f * fmaxf(NdotV, 0.0f))) * rx + ry;
+    float A = -1.04f * a004 + rz, B = 1.04f * a004 + rw;
+    return make_float3(fminf(fmaxf(f0.x * A + B, 0.0f), 1.0f), fminf(fmaxf(f0.y * A + B, 0.0f), 1.0f),
+                       fminf(fmaxf(f0.z * A + B, 0.0f), 1.0f));
+}
 
 struct FLMaterial {
     float base_r, base_g, base_b, metallic;
@@ -40,6 +84,15 @@ struct FLSurfaceSample {
     int object_id;
     int double_sided;
 };
+
+FL_DEVICE void fl_blur_glossy(FLSurfaceSample& s, float min_ray_pdf) {
+    if (!fl_filter_glossy_enable || !(min_ray_pdf < 1.0f)) return;
+    float blur_alpha = 0.5f * sqrtf(1.0f - fmaxf(min_ray_pdf, 0.0f));
+    if (s.alpha < blur_alpha) {
+        s.alpha = blur_alpha;
+        s.roughness = sqrtf(blur_alpha);
+    }
+}
 
 FL_DEVICE float3 fl_offset_ray(float3 p, float3 n, float sign_dir) {
     float scale = 1e-4f * fmaxf(1.0f, fmaxf(fabsf(p.x), fmaxf(fabsf(p.y), fabsf(p.z))));
@@ -270,6 +323,29 @@ FL_DEVICE void fl_bsdf_probs(const FLSurfaceSample& s, float& p_diff, float& p_s
 }
 
 // Evaluate f(wo, wi) * max(dot(N, wi), 0)
+// Albedo-scaling multiple-scattering compensation, as Cycles' multiscatter GGX
+// (bsdf_microfacet.h: microfacet_ggx_preserve_energy): scale the single-scatter lobe by
+// 1 + Fms (1 - E) / E, with E the lobe's directional albedo at mu_o (ggx_ms_table.cuh),
+// Fss the hemispherical average of Schlick's Fresnel and Fms = Fss Eavg / (1 - Fss (1 - Eavg)).
+FL_DEVICE float3 fl_ggx_ms_scale(float NdotV, float alpha, float3 f0) {
+    if (!fl_ms_enable) return make_float3(1.0f, 1.0f, 1.0f);
+    const int n = FL_GGX_MS_N;
+    float x = fl_clampf(sqrtf(fmaxf(alpha, 0.0f)), 0.0f, 1.0f) * (float)(n - 1);
+    float y = fl_clampf(NdotV, 0.0f, 1.0f) * (float)(n - 1);
+    int x0 = min((int)x, n - 2), y0 = min((int)y, n - 2);
+    float fx = x - (float)x0, fy = y - (float)y0;
+    float e00 = fl_ggx_E_tab[x0 * n + y0], e01 = fl_ggx_E_tab[x0 * n + y0 + 1];
+    float e10 = fl_ggx_E_tab[(x0 + 1) * n + y0], e11 = fl_ggx_E_tab[(x0 + 1) * n + y0 + 1];
+    float E = fmaxf((e00 * (1.0f - fy) + e01 * fy) * (1.0f - fx) + (e10 * (1.0f - fy) + e11 * fy) * fx, 1e-3f);
+    float Eavg = fl_ggx_Eavg_tab[x0] * (1.0f - fx) + fl_ggx_Eavg_tab[x0 + 1] * fx;
+    float missing = (1.0f - E) / E;
+    float3 Fss = make_float3(f0.x + (1.0f - f0.x) / 21.0f, f0.y + (1.0f - f0.y) / 21.0f, f0.z + (1.0f - f0.z) / 21.0f);
+    return make_float3(
+        1.0f + missing * Fss.x * Eavg / (1.0f - Fss.x * (1.0f - Eavg)),
+        1.0f + missing * Fss.y * Eavg / (1.0f - Fss.y * (1.0f - Eavg)),
+        1.0f + missing * Fss.z * Eavg / (1.0f - Fss.z * (1.0f - Eavg)));
+}
+
 FL_DEVICE float3 fl_eval_bsdf_cos(const FLSurfaceSample& s, float3 wo, float3 wi) {
     float NdotL = fl_dot3(s.shading_n, wi);
     float NdotV = fl_dot3(s.shading_n, wo);
@@ -285,6 +361,9 @@ FL_DEVICE float3 fl_eval_bsdf_cos(const FLSurfaceSample& s, float3 wo, float3 wi
 
     // Energy-compensated diffuse attenuation by (1 - F_avg) on dielectric part
     float3 spec = fl_scale3(F, (D * G2) / fmaxf(4.0f * NdotV, 1e-8f));
+    if (fl_ms_enable) spec = fl_mul3(spec, fl_ggx_ms_scale(NdotV, s.alpha, s.f0));
+    if (fl_diel_diff_enable) F = fl_fresnel_schlick(fl_diffuse_f0(s.f0), VdotH);
+    if (fl_diel_layer_enable) F = fl_diel_layer_E(fl_diffuse_f0(s.f0), s.roughness, NdotV);
     float3 diff = fl_scale3(fl_mul3(s.kd, make_float3(1.0f - F.x, 1.0f - F.y, 1.0f - F.z)), NdotL / FL_PI);
     return fl_add3(diff, spec);
 }
@@ -308,6 +387,9 @@ FL_DEVICE void fl_eval_bsdf_split_cos(
     float G2 = fl_ggx_G2(NdotV, NdotL, s.alpha);
     float3 F = fl_fresnel_schlick(s.f0, VdotH);
     out_spec_cos = fl_scale3(F, (D * G2) / fmaxf(4.0f * NdotV, 1e-8f));
+    if (fl_ms_enable) out_spec_cos = fl_mul3(out_spec_cos, fl_ggx_ms_scale(NdotV, s.alpha, s.f0));
+    if (fl_diel_diff_enable) F = fl_fresnel_schlick(fl_diffuse_f0(s.f0), VdotH);
+    if (fl_diel_layer_enable) F = fl_diel_layer_E(fl_diffuse_f0(s.f0), s.roughness, NdotV);
     out_diff_cos = fl_scale3(fl_mul3(s.kd, make_float3(1.0f - F.x, 1.0f - F.y, 1.0f - F.z)), NdotL / FL_PI);
 }
 
@@ -561,6 +643,28 @@ FL_DEVICE void fl_sample_analytic_light(
         if (dist2 <= 1e-12f) return;
         float dist = sqrtf(dist2);
         float3 dir_c = fl_scale3(to_c, 1.0f / dist);
+
+        if (fl_soft_falloff_enable) {
+            // Cycles soft falloff: disk of radius r through the centre, facing ref_pos (lightN = -dir_c).
+            float r = fmaxf(lt.radius, 1e-4f);
+            float3 T, B;
+            fl_onb(dir_c, T, B);
+            float rho = r * sqrtf(rng.next_f());
+            float phi = 2.0f * FL_PI * rng.next_f();
+            float3 lp = fl_add3(c, fl_add3(fl_scale3(T, rho * cosf(phi)), fl_scale3(B, rho * sinf(phi))));
+            float3 to_l = fl_sub3(lp, ref_pos);
+            float d2 = fl_dot3(to_l, to_l);
+            if (d2 <= 1e-12f) return;
+            float d = sqrtf(d2);
+            float3 wi = fl_scale3(to_l, 1.0f / d);
+            float cos_l = fl_dot3(dir_c, wi);  // dot(lightN, -D)
+            if (cos_l <= 1e-6f) return;
+            out_wi = wi;
+            out_dist = d;
+            out_radiance = fl_scale3(lcol, lt.power_or_irrad / (4.0f * FL_PI * FL_PI * r * r));
+            out_pdf_sa = d2 / (cos_l * FL_PI * r * r);
+            return;
+        }
 
         // Sample visible hemisphere of sphere facing ref_pos
         float3 T, B;

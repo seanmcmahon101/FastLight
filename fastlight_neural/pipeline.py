@@ -53,10 +53,76 @@ class NeuralConfig:
     online_train_cuda_graph: bool = True
     online_train_interval: int = 4
     online_replay_bounces: int = 6
+    cache_terminal_le: bool = False   # cache_depth targets also get the next vertex's emission (Cycles' terminal bounce)
+    cache_depth_frac: float = 0.0     # > 0: blend cache targets of depth cache_depth and cache_depth + 1
+    match_guide_mis: bool = False     # GI-ray MIS weights use the unguided BSDF pdf, like DI (weights then sum to one)
+    di_deferred_visibility: bool = False  # ReSTIR DI: reservoirs stay unshadowed; only the final winner is shadow-tested
+    match_sky_mis: bool = False       # sky misses of GI rays get full weight where sky DI is skipped (rough < 0.14)
+    cache_depth: int = 0              # > 0: cache targets cover exactly this many further path vertices (reference bounce limit)
     nirc_lr: float = 4.0e-3
     look: str = "Medium High Contrast"
     use_jitter: bool = True
+    # Head-to-head additions (off by default; the shipping configuration is unchanged):
+    mv_at_sample: bool = False        # motion vectors at the jittered sample (static camera -> zero motion)
+    jitter_filter: str = "box"        # "box" or "bh" (Blackman-Harris 1.5 px, Cycles' film filter)
+    static_accum: bool = False        # experimental: no-clamp running mean in the temporal pass (worse on validation)
+    static_max_hist: float = 256.0
+    still_camera: bool = False        # camera unchanged since the last frame: exact-pixel history + progressive TAA
+    still_taa_window: float = 32.0    # TAA blend weight floor = 1 / window while the camera is still
+    still_taa_clamp: bool = True      # keep a wide (4 sigma) clamp in the still-camera TAA
+    still_noclamp: bool = False       # still camera: no neighbourhood clamp on temporal history
+    still_taa: bool = True            # still camera: progressive TAA (False keeps the normal TAA)
+    still_max_hist: float = 16.0      # still camera + still_noclamp: temporal history length (frames)
+    firefly_clamp: bool = True        # temporal pass: clamp single-pixel outliers against the 3x3 neighbourhood
+    nirc_huber_beta: float = 8.0      # NIRC loss: Huber threshold in relative units (large = relative L2, unbiased)
+    nirc_td_weight: float = 0.35      # NIRC loss: weight of the 1-step bootstrapped (TD) target
+    gi_extra_bounce: bool = False     # trace one more bounce (x1 -> x2) and query the cache at x2
+    render_scale: float = 1.0         # internal resolution scale; the final image is upscaled (bicubic) to the output size
+    atrous_sym: bool = False          # A-trous: pair-symmetric luminance tolerance (less energy loss)
+    atrous_flat: bool = False         # A-trous coarse passes: relax normal-map weight on flat coplanar surfaces (contrast-gated)
+    atrous_flat_still_only: bool = False  # ... only while the camera is still (still_camera mode)
+    clamp_indirect_px: float = 0.0    # > 0: also clamp GI like Cycles' sample_clamp_indirect (RGB sum of the pixel contribution)
+    gi_reuse_fair_m: int = 0          # ReSTIR GI reuse: rejected neighbour samples add no M (1: normal/direction tests, 3: also Jacobian)
+    tclamp_diff_motion: float = 1.75  # temporal history clamp half-width in sigmas: diffuse while moving
+    tclamp_diff_static: float = 2.85  # ... diffuse at low motion
+    tclamp_spec: float = 2.40         # ... specular
+    spec_vmv_rough: float = 0.0       # > 0: smooth specular below this roughness reprojects with virtual (reflection) motion
+    motion_temporal_flags: int = 0    # camera moving: 1 no shift resets, 2 weight floor 1/max_hist, 4 motion clamp width everywhere
+    gi_cap_t_motion: int = 0          # camera moving: cap ReSTIR GI temporal M (0 = default 12)
+    gi_cap_s_motion: int = 0          # camera moving: cap ReSTIR GI spatial neighbour M (0 = default 4)
+    gi_caps_always: bool = False      # apply gi_cap_t_motion / gi_cap_s_motion with a still camera too
+    gi_cap_t_still: int = 0           # camera still (and not gi_caps_always): cap ReSTIR GI temporal M (0 = default 12)
+    gi_cap_s_still: int = 0           # camera still (and not gi_caps_always): cap ReSTIR GI spatial neighbour M (0 = default 4)
+    filter_lamps: bool = False        # point/spot/area lamps' diffuse goes through the spatial filter (only the sun stays unfiltered)
+    spec_vmv_mode: int = 0            # virtual motion: 1 jitter-consistent position, 2 moments from the virtual taps, 4 no history clamp
+    spec_hist_motion: float = 5.0     # ... and keeps this many frames of history while the camera moves
+    taa_v2: bool = False              # TAA: Catmull-Rom history + YCoCg variance clipping
+    taa_alpha_motion: float = 0.1     # taa_v2: blend weight of the current frame while moving
+    taa_alpha_still: float = 0.08     # taa_v2: blend weight at low motion
+    taa_gamma: float = 1.0            # taa_v2: clip box half-size in neighbourhood sigmas
     seed: int = 12345
+    ms_ggx: bool = False              # GGX multiple-scattering energy compensation (Cycles' multiscatter GGX); off = single-scatter
+    diel_diffuse: bool = False        # diffuse attenuated by the dielectric layer's Fresnel only (Principled); off = metallic-mixed F
+    replay_sun: bool = False          # cache-training paths also sample the physical sky's sun disc (off: they omit it)
+    taa_hist_conf: bool = False       # taa_v2 while moving: blend toward the current frame where the denoiser's history is short
+    nirc_lr_decay: float = 0.97       # online cache training: per-step learning-rate decay factor
+    nirc_lr_floor: float = 0.20       # online cache training: learning-rate decay floor (fraction of nirc_lr)
+    taa_upsample: bool = False        # render_scale < 1: temporal upsampling to the output size instead of TAA + bicubic
+    taau_sigma: float = 0.42          # taa_upsample: Gaussian gather radius (std, output pixels)
+    taau_alpha_still: float = 0.0     # taa_upsample: blend alpha with a still camera (0: taa_alpha_still)
+    taau_alpha_motion: float = 0.0    # taa_upsample: blend alpha while moving (0: taa_alpha_motion)
+    taau_motion_only: bool = False    # taa_upsample: output it only while the camera moves (TAA + bicubic when still; both always run)
+    soft_falloff: bool = False        # point lamps as Cycles' default "Soft Falloff" (disk facing the shading point); off = sphere
+    di_jacobian: bool = False         # ReSTIR DI reuse of point/area-lamp samples: distance Jacobian d_src^2/d_dst^2 (off: none)
+    filter_glossy: bool = False       # Cycles' default Filter Glossy 1.0 at GI vertices x1, x2 and cache-training vertices (off: none)
+    clamp_px_sample_only: bool = False  # clamp_indirect_px: clamp the traced GI samples only, not the reused ReSTIR GI output
+    # Glossy / specular (round 4). Defaults reproduce the round-3 pipeline exactly.
+    smooth_diff_frac: float = 0.0     # > 0: smooth dark dielectrics (rough < 0.14, diffuse lum < 0.12) sample the diffuse lobe with
+                                      # this probability in the GI trace (mixture pdf), so the cache-only diffuse gets a sampled residual
+    atrous_spec_lo: float = 0.04      # A-trous: specular spatial weight ramps (smoothstep) from 0 at this roughness ...
+    atrous_spec_hi: float = 0.18      # ... to 1 at this roughness
+    atrous_spec_still_only: bool = False  # the two values above apply only while the camera is still (else 0.04 / 0.18)
+    diel_layer: bool = False          # diffuse under the dielectric layer scaled by 1 - E_spec(view) (Principled layering), not 1 - F(v.h)
 
 
 @dataclass
@@ -89,6 +155,8 @@ class FastLightNeuralPipeline:
         self.device = torch.device(device)
         self._agx_luts: dict[str, tuple[torch.Tensor, int, float, float]] = {}
         self.frame_idx = 0
+        self._cam_moved = True   # still-camera mode: set when the view changes
+        self._still_frames = 0   # frames rendered since the camera last moved
 
         # Reuse M1's exact scene upload & LBVH
         self.rt = FastLightRayTracer(scene)
@@ -134,6 +202,26 @@ class FastLightNeuralPipeline:
         # Compile CUDA modules
         self.restir_mod = get_restir_module()
         self.temporal_mod = get_temporal_module()
+        # Module-wide switches in __constant__ memory (bsdf_kernels.cuh). Set on every construction so a
+        # later pipeline in the same process never inherits an earlier pipeline's setting.
+        for _name, _on, _mods in (
+            ("fl_ms_enable", self.cfg.ms_ggx, (self.restir_mod, self.temporal_mod)),
+            ("fl_diel_diff_enable", self.cfg.diel_diffuse, (self.restir_mod, self.temporal_mod)),
+            ("fl_diel_layer_enable", self.cfg.diel_layer, (self.restir_mod, self.temporal_mod)),
+            ("fl_replay_sun_enable", self.cfg.replay_sun, (self.restir_mod,)),
+            ("fl_taa_conf_enable", self.cfg.taa_hist_conf, (self.temporal_mod,)),
+            ("fl_soft_falloff_enable", self.cfg.soft_falloff, (self.restir_mod, self.temporal_mod)),
+            ("fl_filter_glossy_enable", self.cfg.filter_glossy, (self.restir_mod, self.temporal_mod)),
+            ("fl_clamp_px_sample_only", self.cfg.clamp_px_sample_only, (self.restir_mod,)),
+        ):
+            _flag = np.array([1 if _on else 0], np.int32)  # kept alive until the copy has completed
+            for _mod in _mods:
+                _mod.get_global(_name).copy_from_host(_flag.ctypes.data, 4)
+        _fval = np.array([self.cfg.smooth_diff_frac], np.float32)  # kept alive until the copy has completed
+        self.restir_mod.get_global("fl_smooth_diff_frac").copy_from_host(_fval.ctypes.data, 4)
+        self._spec_ss_custom = (self.cfg.atrous_spec_lo, self.cfg.atrous_spec_hi) != (0.04, 0.18)
+        _fss = np.array([self.cfg.atrous_spec_lo, self.cfg.atrous_spec_hi], np.float32)
+        self.temporal_mod.get_global("fl_spec_ss_range").copy_from_host(_fss.ctypes.data, 8)
 
         self._k_gbuf = self.restir_mod.get_function("fl_primary_gbuffer_kernel")
         self._k_di_init = self.restir_mod.get_function("fl_restir_di_initial_kernel")
@@ -147,6 +235,9 @@ class FastLightNeuralPipeline:
         self._k_atrous = self.temporal_mod.get_function("fl_atrous_denoise_kernel")
         self._k_remod = self.temporal_mod.get_function("fl_remodulate_and_tonemap_kernel")
         self._k_taa = self.temporal_mod.get_function("fl_taa_resolve_kernel")
+        self._k_taau = self.temporal_mod.get_function("fl_taau_kernel")
+        self._taau_bufs = None   # (history a, history b, rgb) at the output resolution, allocated on first use
+        self._taau_ping = 0
 
         # Pre-allocated online multi-bounce replay tensors (512 paths x 3 vertices = 1536 samples)
         rb_b = max(self.cfg.online_batch_size, 512) * 3
@@ -190,6 +281,8 @@ class FastLightNeuralPipeline:
         camera.prev_view_proj = prev_vp
         curr_vp = camera.compute_view_proj()
         camera.view_proj = curr_vp
+        if [float(v) for v in curr_vp] != [float(v) for v in self.curr_vp_list]:
+            self._cam_moved = True
         self.curr_vp_list = list(curr_vp)
         self.prev_vp_gpu.copy_(torch.tensor(prev_vp, device=self.device, dtype=torch.float32))
         self.rt.update_camera(camera)
@@ -291,6 +384,9 @@ class FastLightNeuralPipeline:
                 np.uint64(self._rp_beta.data_ptr()),
                 np.uint64(self._rp_nvalid.data_ptr()),
                 np.uint64(self._rp_valid.data_ptr()),
+                np.int32(self.cfg.cache_depth),
+                np.int32(1 if self.cfg.cache_terminal_le else 0),
+                np.float32(self.cfg.cache_depth_frac),
             ),
             stream=cp_stream,
         )
@@ -301,7 +397,7 @@ class FastLightNeuralPipeline:
             self._capture_train_graph(batch_samples)
             self._train_graph_key = key
         for _ in range(max(1, self.cfg.online_steps_per_frame)):
-            decay = max(0.97 ** self._train_steps, 0.20)
+            decay = max(self.cfg.nirc_lr_decay ** self._train_steps, self.cfg.nirc_lr_floor)
             for base, f in zip(self._lr_base, self._lr_scale):
                 base.fill_(self.cfg.nirc_lr * f * decay)
             if use_graph:
@@ -358,6 +454,8 @@ class FastLightNeuralPipeline:
             beta_weight=b["beta"],
             bounds_bytes=self.bounds_bytes,
             sample_weight=b["weight"],
+            huber_beta=self.cfg.nirc_huber_beta,
+            td_weight=self.cfg.nirc_td_weight,
         )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.nirc.parameters(), 1.0)
@@ -408,6 +506,12 @@ class FastLightNeuralPipeline:
         eff_spp = int(spp or self.cfg.spp)
         w = int(width or self.scene.camera.width)
         h = int(height or self.scene.camera.height)
+        out_w, out_h = w, h
+        if self.cfg.render_scale < 1.0:
+            # Render internally at a lower resolution and upscale the final image (bicubic, on the GPU,
+            # inside the timed frame), like a game's render-scale setting.
+            w = max(16, int(round(w * self.cfg.render_scale)))
+            h = max(16, int(round(h * self.cfg.render_scale)))
         num_pixels = w * h
 
         if self.restir_buf.width != w or self.restir_buf.height != h:
@@ -417,6 +521,11 @@ class FastLightNeuralPipeline:
 
         rb = self.restir_buf
         tb = self.temporal_buf
+        extra = bool(self.cfg.gi_extra_bounce and self.cfg.enable_nirc)
+        still = bool(self.cfg.still_camera and self.frame_idx > 0 and not self._cam_moved)
+        self._still_frames = self._still_frames + 1 if still else 0
+        cam_moving_now = bool(self._cam_moved and self.frame_idx > 0)
+        self._cam_moved = False
         cam = self.scene.camera
         cam_bytes = _pack_camera(cam, width=w, height=h)
         cam_arg = np.void(cam_bytes)
@@ -447,7 +556,7 @@ class FastLightNeuralPipeline:
             (block,),
             (
                 np.int32(w), np.int32(h),
-                np.int32(1 if self.cfg.use_jitter else 0),
+                np.int32((1 if self.cfg.use_jitter else 0) | (2 if self.cfg.mv_at_sample else 0) | (4 if self.cfg.jitter_filter == "bh" else 0)),
                 np.uint64(frame_seed),
                 np.int32(self.scene.num_triangles),
                 np.uint64(self.rt.bvh.nodes.data.ptr),
@@ -547,6 +656,8 @@ class FastLightNeuralPipeline:
                     np.uint64(rb.di_res_init.data_ptr()),
                     np.uint64(rb.sun_diff.data_ptr()),
                     np.uint64(rb.sun_spec.data_ptr()),
+                    np.uint64(rb.lamp_diff.data_ptr() if self.cfg.filter_lamps else 0),
+                    np.int32(1 if self.cfg.di_deferred_visibility else 0),
                 ),
                 stream=cp_stream,
             )
@@ -581,6 +692,9 @@ class FastLightNeuralPipeline:
                     np.uint64(rb.curr_di_res().data_ptr()),
                     np.uint64(rb.diff_di.data_ptr()),
                     np.uint64(rb.spec_di.data_ptr()),
+                    np.int32(1 if self.cfg.di_deferred_visibility else 0),
+                    np.int32(1 if self.cfg.match_sky_mis else 0),
+                    np.int32(1 if self.cfg.di_jacobian else 0),
                 ),
                 stream=cp_stream,
             )
@@ -632,6 +746,15 @@ class FastLightNeuralPipeline:
                     np.uint64(rb.gi_wi_pdf.data_ptr()),
                     np.uint64(rb.gi_w_diff.data_ptr()),
                     np.uint64(rb.gi_w_spec.data_ptr()),
+                    np.int32(1 if extra else 0),
+                    np.uint64(rb.x2_pos_depth.data_ptr()),
+                    np.uint64(rb.x2_snorm_rough.data_ptr()),
+                    np.uint64(rb.x2_wo.data_ptr()),
+                    np.uint64(rb.x2_kd_f0_pack.data_ptr()),
+                    np.uint64(rb.x1_beta.data_ptr()),
+                    np.float32(self.cfg.clamp_indirect_px),
+                    np.int32(1 if self.cfg.match_sky_mis else 0),
+                    np.int32(1 if self.cfg.match_guide_mis else 0),
                 ),
                 stream=cp_stream,
             )
@@ -642,10 +765,10 @@ class FastLightNeuralPipeline:
                 self.nirc.fused_infer_bounce_cuda(
                     self._k_q1_bounce,
                     num_pixels,
-                    rb.x1_pos_depth,
-                    rb.x1_snorm_rough,
-                    rb.x1_wo,
-                    rb.x1_kd_f0_pack,
+                    rb.x2_pos_depth if extra else rb.x1_pos_depth,
+                    rb.x2_snorm_rough if extra else rb.x1_snorm_rough,
+                    rb.x2_wo if extra else rb.x1_wo,
+                    rb.x2_kd_f0_pack if extra else rb.x1_kd_f0_pack,
                     self.bounds_bytes,
                     rb.nirc_q1_bounce,
                     layout_mode=1,
@@ -687,6 +810,11 @@ class FastLightNeuralPipeline:
                     np.uint64(rb.diff_gi.data_ptr()),
                     np.uint64(rb.spec_gi.data_ptr()),
                     np.uint64(rb.lo_x1.data_ptr()),
+                    np.uint64(rb.x1_beta.data_ptr() if extra else 0),
+                    np.int32(self.cfg.gi_reuse_fair_m),
+                    np.float32(self.cfg.clamp_indirect_px),
+                    np.int32(self.cfg.gi_cap_t_motion if (cam_moving_now or self.cfg.gi_caps_always) else self.cfg.gi_cap_t_still),
+                    np.int32(self.cfg.gi_cap_s_motion if (cam_moving_now or self.cfg.gi_caps_always) else self.cfg.gi_cap_s_still),
                 ),
                 stream=cp_stream,
             )
@@ -750,6 +878,19 @@ class FastLightNeuralPipeline:
                 np.uint64(curr_m.data_ptr()),
                 np.uint64(curr_hl.data_ptr()),
                 np.uint64(tb.variance.data_ptr()),
+                np.int32((1 if still else 0) | (2 if self.cfg.static_accum else 0) | (0 if self.cfg.firefly_clamp else 8) | (16 if self.cfg.still_noclamp else 0)),
+                np.float32(self.cfg.static_max_hist if self.cfg.static_accum else self.cfg.still_max_hist),
+                np.float32(self.cfg.tclamp_diff_motion),
+                np.float32(self.cfg.tclamp_diff_static),
+                np.float32(self.cfg.tclamp_spec),
+                np.uint64(self.prev_vp_gpu.data_ptr()),
+                np.uint64(rb.x1_pos_depth.data_ptr()),
+                np.float32(cam.position[0]), np.float32(cam.position[1]), np.float32(cam.position[2]),
+                np.float32(self.cfg.spec_vmv_rough),
+                np.float32(self.cfg.spec_hist_motion),
+                np.int32(self.cfg.spec_vmv_mode),
+                np.uint64(rb.lamp_diff.data_ptr() if self.cfg.filter_lamps else 0),
+                np.int32(0 if (still or self.frame_idx == 0 or not cam_moving_now) else self.cfg.motion_temporal_flags),
             ),
             stream=cp_stream,
         )
@@ -778,6 +919,8 @@ class FastLightNeuralPipeline:
                         np.uint64(in_s.data_ptr()),
                         np.uint64(out_d.data_ptr()),
                         np.uint64(out_s.data_ptr()),
+                        np.int32((1 if self.cfg.atrous_sym else 0) | (2 if (self.cfg.atrous_flat and (still or not self.cfg.atrous_flat_still_only)) else 0)
+                                 | (4 if (self._spec_ss_custom and (still or not self.cfg.atrous_spec_still_only)) else 0)),
                     ),
                     stream=cp_stream,
                 )
@@ -814,7 +957,52 @@ class FastLightNeuralPipeline:
             stream=cp_stream,
         )
         curr_taa = tb.curr_taa_buffer()
-        if need_agx_buf:
+        taau = bool(self.cfg.taa_upsample and need_agx_buf and (out_w, out_h) != (w, h) and self.cfg.enable_temporal)
+        if taau:
+            if self.cfg.jitter_filter != "box":
+                raise ValueError("taa_upsample recomputes the box-filter jitter; jitter_filter must be 'box'")
+            if self.cfg.use_jitter and not self.cfg.mv_at_sample:
+                raise ValueError("taa_upsample needs motion vectors measured at the jittered sample (mv_at_sample=True)")
+            if self.cfg.taau_sigma <= 0.0:
+                raise ValueError("taa_upsample needs a positive taau_sigma")
+            if self._taau_bufs is None or self._taau_bufs[2].shape[:2] != (out_h, out_w):
+                self._taau_bufs = (
+                    torch.zeros((out_h, out_w, 4), device=self.device, dtype=torch.float32),
+                    torch.zeros((out_h, out_w, 4), device=self.device, dtype=torch.float32),
+                    torch.empty((out_h, out_w, 3), device=self.device, dtype=torch.float32),
+                )
+            h_prev = self._taau_bufs[1 - self._taau_ping]
+            h_curr = self._taau_bufs[self._taau_ping]
+            self._taau_ping ^= 1
+            # Expected per-frame weight of the Gaussian gather: internal sample density x 2*pi*sigma^2 (output px).
+            w_avg = (w * h) / float(out_w * out_h) * 2.0 * np.pi * self.cfg.taau_sigma ** 2
+            a_still = self.cfg.taau_alpha_still or self.cfg.taa_alpha_still
+            a_motion = self.cfg.taau_alpha_motion or self.cfg.taa_alpha_motion
+            n_out = out_w * out_h
+            self._k_taau(
+                ((n_out + block - 1) // block,),
+                (block,),
+                (
+                    np.int32(w), np.int32(h), np.int32(out_w), np.int32(out_h),
+                    np.int32(1 if self.cfg.use_jitter else 0),
+                    np.uint64(frame_seed),
+                    np.int32(self.frame_idx),
+                    np.int32(1 if still else 0),
+                    np.uint64(rb.motion_uv.data_ptr()),
+                    np.uint64(rb.pos_depth.data_ptr()),
+                    np.uint64(rb.prev_pos_depth.data_ptr()),
+                    np.uint64(tb.out_agx_f32.data_ptr()),
+                    np.uint64(h_prev.data_ptr()),
+                    np.uint64(h_curr.data_ptr()),
+                    np.uint64(self._taau_bufs[2].data_ptr()),
+                    np.float32(w_avg / a_motion),
+                    np.float32(w_avg / a_still),
+                    np.float32(self.cfg.taa_gamma),
+                    np.float32(self.cfg.taau_sigma),
+                ),
+                stream=cp_stream,
+            )
+        if need_agx_buf and (not taau or self.cfg.taau_motion_only):
             prev_taa = tb.prev_taa_buffer()
             self._k_taa(
                 (grid,),
@@ -829,6 +1017,13 @@ class FastLightNeuralPipeline:
                     np.uint64(tb.out_agx_f32.data_ptr()),
                     np.uint64(prev_taa.data_ptr()),
                     np.uint64(curr_taa.data_ptr()),
+                    np.uint64(curr_hl.data_ptr()),
+                    np.int32((1 if (still and self.cfg.still_taa) else 0) | (4 if self.cfg.still_taa_clamp else 0)),
+                    np.float32(max(1.0 / (self._still_frames + 1), 1.0 / self.cfg.still_taa_window)),
+                    np.int32(1 if self.cfg.taa_v2 else 0),
+                    np.float32(self.cfg.taa_alpha_motion),
+                    np.float32(self.cfg.taa_alpha_still),
+                    np.float32(self.cfg.taa_gamma),
                 ),
                 stream=cp_stream,
             )
@@ -836,6 +1031,16 @@ class FastLightNeuralPipeline:
 
         # 7. Online NIRC training step from multi-bounce replay paths
         loss_val = self._online_train_step(w, h, frame_seed, cam_arg, env_arg)
+        out_agx_t = curr_taa
+        out_lin_t = tb.out_linear
+        if (out_w, out_h) != (w, h):
+            def _up(x: torch.Tensor) -> torch.Tensor:
+                y = torch.nn.functional.interpolate(x.permute(2, 0, 1)[None], size=(out_h, out_w), mode="bicubic", align_corners=False)
+                return y[0].permute(1, 2, 0)
+            use_taau_out = taau and not (self.cfg.taau_motion_only and still)
+            out_agx_t = self._taau_bufs[2] if use_taau_out else _up(curr_taa).clamp_(0.0, 1.0)
+            if return_linear:
+                out_lin_t = _up(tb.out_linear).clamp_min_(0.0)
         ev_train.record(stream_pt)
 
         # Swap ping-pong buffers & record camera view_proj
@@ -854,8 +1059,8 @@ class FastLightNeuralPipeline:
         else:
             gpu_ms = nirc_infer_ms = trace_ms = temporal_ms = nirc_train_ms = 0.0
 
-        lin_np = tb.out_linear.detach().cpu().numpy() if return_linear else None
-        agx_np = curr_taa.detach().cpu().numpy() if return_agx else None
+        lin_np = out_lin_t.detach().cpu().numpy() if return_linear else None
+        agx_np = out_agx_t.detach().cpu().numpy() if return_agx else None
         total_ms = (time.perf_counter() - t_wall0) * 1000.0
         peak_vram_mb = float(torch.cuda.max_memory_allocated(self.device)) / (1024.0 * 1024.0)
 

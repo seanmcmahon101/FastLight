@@ -83,6 +83,30 @@ To refresh the baked data after changing Blender or a scene:
 
 ## Open issues
 
-- **Pretraining is train-on-test.** `colab_pretrain.py` trains on the three hero scenes, with augmentations, so the frame-1 gains of the pretrained network over random weights say nothing about unseen scenes. Starting from random weights instead, the 720p eval scores a mean FLIP of 0.149: scene1 0.184, scene2 0.136 and scene3 0.127. So scene1's result depends on having pretrained on scene1 itself. Before the targets can be claimed for new scenes, the network needs pretraining on a separate set of varied scenes and an eval on scenes it hasn't seen.
+- **For unseen scenes, the Stage 2 targets hold only from random weights, and only just.** The shipping checkpoint `models/pretrained_nirc.pt` was pretrained on the three hero scenes, so the results above are train-on-test. `models/pretrained_nirc_heldout.pt` was pretrained only on ten separate scenes from `scenes/generate_training_scenes.py`, and it misses the FLIP target at both resolutions: mean FLIP is 0.157 at 720p and 0.158 at 1080p, against ≤ 0.15. SSIM (0.924) still passes. PSNR (26.2–26.3 dB) passes only just. The held-out checkpoint is also worse than starting from random weights (0.149 / 0.148). It helps scene1 (0.164 against 0.184 at 720p), but it hurts scene2 and scene3. Its frame-1 FLIP beats random weights in every scene, but after 56 frames of online training it ends behind them. From random weights, the hero scenes are unseen by definition, and mean FLIP is 0.149 at 720p and 0.148 at 1080p: inside the target by 0.001–0.002, with scene1 alone at 0.184 / 0.165. SSIM and PSNR pass with margin. Frame 1 is much worse from random weights, though: a mean FLIP of 0.41 against 0.32 from the held-out checkpoint.
+
+  | 720p | Mean FLIP | SSIM | PSNR | scene1 FLIP | scene2 FLIP | scene3 FLIP | Frame-1 FLIP (s1 / s2 / s3) |
+  |---|---|---|---|---|---|---|---|
+  | Held-out pretraining | 0.157 | 0.924 | 26.2 | 0.164 | 0.165 | 0.142 | 0.326 / 0.378 / 0.263 |
+  | Hero pretraining (train-on-test) | 0.132 | 0.936 | 28.3 | 0.123 | 0.146 | 0.127 | 0.239 / 0.308 / 0.223 |
+  | Random weights | 0.149 | 0.930 | 27.1 | 0.184 | 0.136 | 0.127 | 0.532 / 0.418 / 0.272 |
+
+  | 1080p | Mean FLIP | SSIM | PSNR | scene1 FLIP | scene2 FLIP | scene3 FLIP | Frame-1 FLIP (s1 / s2 / s3) |
+  |---|---|---|---|---|---|---|---|
+  | Held-out pretraining | 0.158 | 0.925 | 26.3 | 0.155 | 0.171 | 0.147 | 0.325 / 0.410 / 0.280 |
+  | Hero pretraining (train-on-test) | 0.130 | 0.936 | 28.8 | 0.118 | 0.145 | 0.128 | 0.243 / 0.338 / 0.243 |
+  | Random weights | 0.148 | 0.931 | 27.3 | 0.165 | 0.146 | 0.133 | 0.525 / 0.448 / 0.288 |
+
+  Settings: `eval_metrics --all-scenes --spp 1 --online-train-interval 4 --init-weights {models/pretrained_nirc_heldout.pt, models/pretrained_nirc.pt, none}`. The held-out checkpoint used the same pretraining settings as the hero checkpoint, fixed before any eval: `colab_pretrain.py --scenes-dir scenes/training --out models/pretrained_nirc_heldout.pt --epochs 12 --steps-per-scene 60 --batch-paths 4096 --augment-prob 0.25 --seed 42`, 57 s on the RTX 4060. To rebuild the training scenes (about 45 s, 510 MB, ignored by git), run `blender --background --python scenes/generate_training_scenes.py`; add `-- --preview` to get Cycles previews in `scenes/training/previews/`.
+
+  The result holds on a validation split that never touches the hero scenes. The network was pretrained with the same settings on seven training scenes and scored on the other three. Those three are `t05_galley_kitchen`, `t08_desert_ruins` and `t09_rooftop_twilight`, with Cycles references at 512 spp made by `render_cycles_refs.render_scene_refs`. Before the run, the rule was fixed: whichever start scored the lowest validation FLIP would be the one carried to the hero scenes.
+
+  | Validation, 720p | Mean FLIP | kitchen | desert | rooftop | Frame-1 FLIP (k / d / r) |
+  |---|---|---|---|---|---|
+  | Random weights | 0.112 | 0.165 | 0.083 | 0.089 | 0.528 / 0.135 / 0.181 |
+  | Pretrained network only, hash table reset to its random init | 0.121 | 0.191 | 0.083 | 0.089 | 0.314 / 0.133 / 0.146 |
+  | Full pretrained checkpoint | 0.128 | 0.211 | 0.085 | 0.089 | 0.317 / 0.133 / 0.143 |
+
+  Random weights win, so the hero numbers to quote for unseen scenes are the random-weight rows above; the hash-table-reset variant was not run on the hero scenes. The pretrained hash table explains about half the loss. Its entries average 0.107 in magnitude, against 0.0005 at initialisation, and they are keyed to other scenes' bounding boxes. The other half comes from the pretrained network weights themselves. Both pretrained starts win frame 1 and lose by frame 56, mostly in the sunlit kitchen. With this pretraining recipe, pretraining buys a faster first frame at the cost of the converged image. Until a pretraining recipe beats random weights on this validation split, unseen scenes should start from random weights (`--init-weights none`) or accept the worse converged image.
 - **The speed margin is thin.** Scene2 at 1080p leaves 1.3 ms of headroom. The biggest remaining costs there are GI tracing (8 ms), ReSTIR DI candidate generation (4 ms), À-Trous filtering (3.4 ms) and NIRC inference (3.5 ms).
 - **Remaining error is in glossy reflections and dusk shadows.** Glossy metal reflections are softer than in Cycles, and scene2 stays closest to the FLIP limit.

@@ -35,6 +35,9 @@ FL_DEVICE float3 fl_temp_clamp3(float3 v, float3 lo, float3 hi) {
 
 #ifdef __CUDACC__
 
+// A-trous specular ramp range (lo, hi roughness), used when atrous_mode bit 4 is set (NeuralConfig.atrous_spec_lo/hi).
+__constant__ float fl_spec_ss_range[2] = {0.04f, 0.18f};
+
 // ---------------------------------------------------------------------------
 // 1. Temporal Reprojection + Neighborhood Variance Clamping + Firefly Suppression
 // ---------------------------------------------------------------------------
@@ -68,7 +71,21 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
     float4* __restrict__ out_spec_accum,
     float4* __restrict__ out_moments,
     float* __restrict__ out_hist_len,
-    float2* __restrict__ out_variance // (var_diff, var_spec)
+    float2* __restrict__ out_variance, // (var_diff, var_spec)
+    int static_accum,                  // progressive accumulation while the camera is still
+    float static_max_hist,
+    float clamp_k_d_motion,            // history clamp half-width (neighbourhood sigmas), diffuse, moving
+    float clamp_k_d_static,            // ... diffuse, low motion
+    float clamp_k_s,                   // ... specular
+    const float* __restrict__ prev_vp16,       // previous view-projection (virtual motion of reflections)
+    const float4* __restrict__ x1_pos_depth,   // GI sample hit: (pos, t) or (dir, -2) for an env miss
+    float cam_x, float cam_y, float cam_z,
+    float spec_vmv_rough,              // > 0: smooth specular (rough below this) reprojects with the reflection's virtual motion
+    float spec_hist_motion,            // virtual-motion specular: history length while moving
+    int spec_vmv_mode,                 // bit 1: jitter-consistent virtual position, bit 2: virtual specular moments, bit 4: no clamp
+    const float4* __restrict__ lamp_diff,      // non-null: lamp diffuse to add to the filtered diffuse signal
+    int motion_flags                   // camera moving this frame: bit 1 no luminance-shift history resets,
+                                       // bit 2 blend-weight floor 1/max_hist (not 0.05), bit 4 motion clamp width everywhere
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int num_pixels = width * height;
@@ -97,10 +114,11 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
     // Crisp deterministic sun_diff kept sharp (temporally accumulated only, never blurred by À-Trous)
     float3 cur_di = fl_temp_sanitize(make_float3(sun_diff[pix].x, sun_diff[pix].y, sun_diff[pix].z), 1e5f);
     // ReSTIR DI (local/sky) + Indirect GI go through temporal + edge-stopping À-Trous
+    float4 ld_c4 = lamp_diff ? lamp_diff[pix] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float3 cur_d = fl_temp_sanitize(make_float3(
-        diff_di[pix].x + diff_gi[pix].x,
-        diff_di[pix].y + diff_gi[pix].y,
-        diff_di[pix].z + diff_gi[pix].z
+        diff_di[pix].x + diff_gi[pix].x + ld_c4.x,
+        diff_di[pix].y + diff_gi[pix].y + ld_c4.y,
+        diff_di[pix].z + diff_gi[pix].z + ld_c4.z
     ), 1e5f);
     float3 cur_sdi = fl_temp_sanitize(make_float3(spec_di[pix].x, spec_di[pix].y, spec_di[pix].z), 1e5f);
     float3 cur_sgi = fl_temp_sanitize(make_float3(spec_gi[pix].x, spec_gi[pix].y, spec_gi[pix].z), 150.0f);
@@ -122,10 +140,11 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
             if (qx < 0 || qx >= width) continue;
             int qpix = qy * width + qx;
             if (emit_hit[qpix].w < 0.5f) continue;
+            float4 ld_q4 = lamp_diff ? lamp_diff[qpix] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float3 nd = fl_temp_sanitize(make_float3(
-                diff_di[qpix].x + diff_gi[qpix].x,
-                diff_di[qpix].y + diff_gi[qpix].y,
-                diff_di[qpix].z + diff_gi[qpix].z
+                diff_di[qpix].x + diff_gi[qpix].x + ld_q4.x,
+                diff_di[qpix].y + diff_gi[qpix].y + ld_q4.y,
+                diff_di[qpix].z + diff_gi[qpix].z + ld_q4.z
             ), 1e5f);
             float3 ns_gi = fl_temp_sanitize(make_float3(spec_gi[qpix].x, spec_gi[qpix].y, spec_gi[qpix].z), 150.0f);
             float3 ns_v = fl_add3(fl_temp_sanitize(make_float3(spec_di[qpix].x, spec_di[qpix].y, spec_di[qpix].z), 1e5f), ns_gi);
@@ -151,15 +170,16 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
     float3 sig_sgi = make_float3(sqrtf(var_sgi3.x), sqrtf(var_sgi3.y), sqrtf(var_sgi3.z));
 
     // Clamp isolated single-pixel indirect fireflies relative to 3x3 neighborhood stats
+    // (static_accum bit 8 turns these clamps off; diagnostics)
     float ld_c = fl_temp_lum(cur_d);
     float max_d = fmaxf(fl_temp_lum(mu_d) + 5.0f * fl_temp_lum(sig_d), 8.0f);
-    if (ld_c > max_d) cur_d = fl_scale3(cur_d, max_d / ld_c);
+    if (!(static_accum & 8) && ld_c > max_d) cur_d = fl_scale3(cur_d, max_d / ld_c);
 
     float ls_gi = fl_temp_lum(cur_sgi);
     float s_mult = (rough > 0.14f) ? 5.0f : 7.0f;
     float s_floor = (rough > 0.14f) ? 8.0f : 20.0f;
     float max_sgi = fmaxf(fl_temp_lum(mu_sgi) + s_mult * fl_temp_lum(sig_sgi), s_floor);
-    if (ls_gi > max_sgi) cur_sgi = fl_scale3(cur_sgi, max_sgi / ls_gi);
+    if (!(static_accum & 8) && ls_gi > max_sgi) cur_sgi = fl_scale3(cur_sgi, max_sgi / ls_gi);
     float3 cur_s = fl_add3(cur_sdi, cur_sgi);
 
     float3 out_di = cur_di;
@@ -172,6 +192,7 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
 
     if (enable_temporal && frame_idx > 0) {
         float2 mv = motion_uv[pix];
+        if (static_accum & 1) mv = make_float2(0.0f, 0.0f);  // camera still: history is at this pixel
         float prev_u = ((float)px + 0.5f) / (float)width - mv.x;
         float prev_v = ((float)py + 0.5f) / (float)height - mv.y;
         float fx = prev_u * (float)width - 0.5f;
@@ -232,16 +253,19 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
             float prev_hl = hist_l_acc * inv_w;
 
             bool low_motion = (fabsf(mv.x) + fabsf(mv.y)) < 0.002f;
+            // Still camera (motion measured at the sample is ~0): accumulate progressively.
+            bool still = (static_accum & 2) && (fabsf(mv.x) + fabsf(mv.y)) < 2e-5f;
             float shift_d = fabsf(fl_temp_lum(mu_d) - fl_temp_lum(hist_d)) / fmaxf(fl_temp_lum(hist_d) + fl_temp_lum(mu_d), 0.05f);
             float shift_di = fabsf(fl_temp_lum(cur_di) - fl_temp_lum(hist_di)) / fmaxf(fl_temp_lum(hist_di) + fl_temp_lum(cur_di), 0.05f);
-            if (shift_d > 0.45f || shift_di > 0.45f) {
+            float shift_thr = still ? 0.85f : 0.45f;
+            if (!(motion_flags & 1) && (shift_d > shift_thr || shift_di > shift_thr)) {
                 prev_hl = fminf(prev_hl, 2.0f);
             }
 
             // Use wide 2.75*sigma clamp when static so skewed 1-spp noise doesn't bias converged GI downward
-            float sig_mult_d = (low_motion && shift_d < 0.35f) ? 2.85f : 1.75f;
+            float sig_mult_d = (low_motion && shift_d < 0.35f && !(motion_flags & 4)) ? clamp_k_d_static : clamp_k_d_motion;
             float3 d_pad = fl_add3(fl_scale3(sig_d, sig_mult_d), make_float3(0.025f, 0.025f, 0.025f));
-            float3 s_pad = fl_add3(fl_scale3(sig_s, 2.40f), make_float3(0.025f, 0.025f, 0.025f));
+            float3 s_pad = fl_add3(fl_scale3(sig_s, clamp_k_s), make_float3(0.025f, 0.025f, 0.025f));
             float3 clamp_d_lo = fl_max3(fl_sub3(mu_d, d_pad), 0.0f);
             float3 clamp_d_hi = fl_add3(mu_d, d_pad);
             float3 clamp_s_lo = fl_max3(fl_sub3(mu_s, s_pad), 0.0f);
@@ -251,11 +275,107 @@ extern "C" __global__ void fl_temporal_reproject_kernel(
             float3 hist_s_c = (rough < 0.15f) ? hist_s : fl_temp_clamp3(hist_s, clamp_s_lo, clamp_s_hi);
 
             h_len = fminf(prev_hl + 1.0f, fmaxf(max_hist_diff, max_hist_spec));
-            float alpha_d = fmaxf(1.0f / fminf(h_len, max_hist_diff), 0.05f);
-            float alpha_di = (shift_di > 0.30f) ? fmaxf(alpha_d, 0.35f) : alpha_d;
+            float alpha_d = fmaxf(1.0f / fminf(h_len, max_hist_diff), (motion_flags & 2) ? 1.0f / fmaxf(max_hist_diff, 1.0f) : 0.05f);
+            float alpha_di = (shift_di > 0.30f && !(motion_flags & 1)) ? fmaxf(alpha_d, 0.35f) : alpha_d;
             float eff_max_s = (rough < 0.15f) ? (low_motion ? fminf(max_hist_spec, 24.0f) : fminf(max_hist_spec, 5.0f)) : max_hist_spec;
+
+            // Virtual motion for smooth specular: a reflection moves like the reflected point seen "through"
+            // the mirror (x0 + view_dir * hit distance), not like the surface. Re-fetch specular history there.
+            if (spec_vmv_rough > 0.0f && rough < spec_vmv_rough && !(static_accum & 1) && prev_vp16 != nullptr) {
+                float4 x1 = x1_pos_depth[pix];
+                float3 x0 = make_float3(pd.x, pd.y, pd.z);
+                float3 vd = fl_safe_norm3(make_float3(x0.x - cam_x, x0.y - cam_y, x0.z - cam_z));
+                float vdn = fl_dot3(vd, sn);
+                float3 refl = fl_safe_norm3(make_float3(vd.x - 2.0f * vdn * sn.x, vd.y - 2.0f * vdn * sn.y, vd.z - 2.0f * vdn * sn.z));
+                float dist = -1.0f;
+                if (x1.w > 0.0f) {
+                    float3 to1 = fl_safe_norm3(make_float3(x1.x - x0.x, x1.y - x0.y, x1.z - x0.z));
+                    if (fl_dot3(to1, refl) > 0.9f) dist = x1.w;
+                } else if (x1.w == -2.0f) {
+                    if (fl_dot3(make_float3(x1.x, x1.y, x1.z), refl) > 0.9f) dist = 1.0e4f;
+                }
+                if (dist > 0.0f) {
+                    float3 pv = make_float3(x0.x + vd.x * dist, x0.y + vd.y * dist, x0.z + vd.z * dist);
+                    float cx = prev_vp16[0] * pv.x + prev_vp16[1] * pv.y + prev_vp16[2] * pv.z + prev_vp16[3];
+                    float cy = prev_vp16[4] * pv.x + prev_vp16[5] * pv.y + prev_vp16[6] * pv.z + prev_vp16[7];
+                    float cw = prev_vp16[12] * pv.x + prev_vp16[13] * pv.y + prev_vp16[14] * pv.z + prev_vp16[15];
+                    // x0 in the previous frame, to express the virtual position relative to the surface's
+                    // history position (shares the surface lookup's jitter handling: spec_vmv_mode bit 1)
+                    float sx = prev_vp16[0] * x0.x + prev_vp16[1] * x0.y + prev_vp16[2] * x0.z + prev_vp16[3];
+                    float sy = prev_vp16[4] * x0.x + prev_vp16[5] * x0.y + prev_vp16[6] * x0.z + prev_vp16[7];
+                    float sw = prev_vp16[12] * x0.x + prev_vp16[13] * x0.y + prev_vp16[14] * x0.z + prev_vp16[15];
+                    if (cw > 1e-6f && sw > 1e-6f) {
+                        float pu = 0.5f * (cx / cw + 1.0f);
+                        float pvv = 0.5f * (1.0f - cy / cw);
+                        if (spec_vmv_mode & 1) {
+                            pu = prev_u + (pu - 0.5f * (sx / sw + 1.0f));
+                            pvv = prev_v + (pvv - 0.5f * (1.0f - sy / sw));
+                        }
+                        if (pu >= 0.0f && pu <= 1.0f && pvv >= 0.0f && pvv <= 1.0f) {
+                            float vfx = pu * (float)width - 0.5f;
+                            float vfy = pvv * (float)height - 0.5f;
+                            int vx0 = (int)floorf(vfx), vy0 = (int)floorf(vfy);
+                            float vtx = vfx - (float)vx0, vty = vfy - (float)vy0;
+                            float vbw[4] = { (1.0f - vtx) * (1.0f - vty), vtx * (1.0f - vty), (1.0f - vtx) * vty, vtx * vty };
+                            float3 gnp = make_float3(gn4.x, gn4.y, gn4.z);
+                            float3 hsv = make_float3(0.0f, 0.0f, 0.0f);
+                            float2 hmv = make_float2(0.0f, 0.0f);
+                            float vw = 0.0f;
+                            for (int k = 0; k < 4; ++k) {
+                                int nx = vx0 + (k & 1), ny = vy0 + (k >> 1);
+                                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                                int qpix = ny * width + nx;
+                                float4 qpd = prev_pos_depth[qpix];
+                                if (qpd.w <= 0.0f) continue;
+                                float4 qgn = prev_gnorm_obj[qpix];
+                                if (__float_as_int(qgn.w) != obj_id) continue;
+                                if (gnp.x * qgn.x + gnp.y * qgn.y + gnp.z * qgn.z < 0.95f) continue;
+                                float plane = fabsf((qpd.x - x0.x) * gnp.x + (qpd.y - x0.y) * gnp.y + (qpd.z - x0.z) * gnp.z);
+                                if (plane > 0.01f * pd.w + 0.005f) continue;
+                                float4 ps_h = prev_spec_accum[qpix];
+                                if (!(isfinite(ps_h.x) && isfinite(ps_h.y) && isfinite(ps_h.z))) continue;
+                                float w = fmaxf(vbw[k], 1e-4f);
+                                hsv = fl_add3(hsv, fl_scale3(make_float3(ps_h.x, ps_h.y, ps_h.z), w));
+                                float4 pm_v = prev_moments[qpix];
+                                hmv.x += pm_v.z * w; hmv.y += pm_v.w * w;
+                                vw += w;
+                            }
+                            if (vw > 0.05f) {
+                                hist_s = fl_scale3(hsv, 1.0f / vw);
+                                if (spec_vmv_mode & 2) { hist_mom.z = hmv.x / vw; hist_mom.w = hmv.y / vw; }
+                                if (!low_motion) eff_max_s = fminf(max_hist_spec, spec_hist_motion);
+                                // reflections can still change (occlusion, other parallax): keep a clamp
+                                hist_s_c = (spec_vmv_mode & 4) ? hist_s : fl_temp_clamp3(hist_s, clamp_s_lo, clamp_s_hi);
+                            }
+                        }
+                    }
+                }
+            }
             float alpha_s = fmaxf(1.0f / fminf(h_len, eff_max_s), 0.04f);
 
+            if ((static_accum & 16) && (static_accum & 1)) {
+                // Camera still: history is exact, so skip the neighbourhood clamp (it biases skewed
+                // 1-spp signals low); the shift test above still resets history on lighting changes.
+                hist_d_c = hist_d;
+                hist_s_c = hist_s;
+                if (!(static_accum & 2)) {
+                    // static_max_hist carries the still-camera history length here
+                    h_len = fminf(prev_hl + 1.0f, fmaxf(static_max_hist, 1.0f));
+                    alpha_d = 1.0f / h_len;
+                    alpha_di = (shift_di > 0.30f) ? fmaxf(alpha_d, 0.35f) : alpha_d;
+                    alpha_s = alpha_d;
+                }
+            }
+            if (still) {
+                // Running mean that forgets with a window of static_max_hist frames (the online-trained
+                // cache is poor in early frames), with no neighbourhood clamp.
+                h_len = fminf(prev_hl + 1.0f, 4096.0f);
+                alpha_d = fmaxf(1.0f / h_len, 1.0f / static_max_hist);
+                alpha_di = (shift_di > 0.30f) ? fmaxf(alpha_d, 0.35f) : alpha_d;
+                alpha_s = alpha_d;
+                hist_d_c = hist_d;
+                hist_s_c = hist_s;
+            }
             out_di = fl_lerp3(hist_di, cur_di, alpha_di);
             out_d = fl_lerp3(hist_d_c, cur_d, alpha_d);
             out_s = fl_lerp3(hist_s_c, cur_s, alpha_s);
@@ -296,7 +416,8 @@ extern "C" __global__ void fl_atrous_denoise_kernel(
     const float4* __restrict__ in_diff,
     const float4* __restrict__ in_spec,
     float4* __restrict__ out_diff,
-    float4* __restrict__ out_spec
+    float4* __restrict__ out_spec,
+    int atrous_mode                     // bit 1: symmetric luminance tolerance (pair-wise, not centre-only)
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int num_pixels = width * height;
@@ -331,7 +452,10 @@ extern "C" __global__ void fl_atrous_denoise_kernel(
     float inv_sig_s = 1.0f / (phi_lum_spec * sqrtf(fmaxf(var_p.y, 1e-5f)) + 0.03f * ls_p + 0.03f);
 
     // Smoothly attenuate spatial specular filtering on near-mirror surfaces (rough < 0.16)
-    float t_r = fl_clampf((rough_p - 0.04f) / (0.18f - 0.04f), 0.0f, 1.0f);
+    // (atrous_mode bit 4: the ramp's roughness range comes from fl_spec_ss_range, NeuralConfig.atrous_spec_lo/hi)
+    float t_r = (atrous_mode & 4)
+        ? fl_clampf((rough_p - fl_spec_ss_range[0]) / fmaxf(fl_spec_ss_range[1] - fl_spec_ss_range[0], 1e-4f), 0.0f, 1.0f)
+        : fl_clampf((rough_p - 0.04f) / (0.18f - 0.04f), 0.0f, 1.0f);
     float spec_spatial_scale = t_r * t_r * (3.0f - 2.0f * t_r);
 
     static const float h_k[3] = { 0.25f, 0.50f, 0.25f };
@@ -381,10 +505,29 @@ extern "C" __global__ void fl_atrous_denoise_kernel(
             float ld_q = fl_temp_lum(d_q);
             float ls_q = fl_temp_lum(s_q);
 
-            float w_d = w_geom * expf(-fabsf(ld_p - ld_q) * inv_sig_d);
+            float isd = inv_sig_d, iss = inv_sig_s;
+            if (atrous_mode & 1) {
+                // Pair-symmetric tolerance: w(p,q) == w(q,p), so a sparse bright sample is not
+                // rejected by its dark neighbours while it is averaged down itself (energy loss).
+                float2 var_q = __ldg(variance + qpix);
+                isd = 1.0f / (phi_lum_diff * sqrtf(fmaxf(0.5f * (var_p.x + var_q.x), 1e-5f)) + 0.06f * fmaxf(ld_p, ld_q) + 0.03f);
+                iss = 1.0f / (phi_lum_spec * sqrtf(fmaxf(0.5f * (var_p.y + var_q.y), 1e-5f)) + 0.03f * fmaxf(ls_p, ls_q) + 0.03f);
+            }
+            float w_d = w_geom * expf(-fabsf(ld_p - ld_q) * isd);
+            if ((atrous_mode & 2) && step_size >= 8 && obj_p == obj_q) {
+                // Flat coplanar surface at the coarse passes: shading-normal (normal-map) differences do not
+                // separate lighting there, so relax the normal weight; a contrast gate keeps contact shadows.
+                float ng = gn_p.x * gn_q4.x + gn_p.y * gn_q4.y + gn_p.z * gn_q4.z;
+                if (ng > 0.995f && plane_dist < 0.003f * depth_p) {
+                    float contrast = fabsf(ld_p - ld_q) / fmaxf(ld_p + ld_q, 0.04f);
+                    float edge = fl_clampf((contrast - 0.04f) * 8.3333f, 0.0f, 1.0f);
+                    float wn_flat = sqrtf(sqrtf(w_n));   // ndot^8
+                    w_d = h_k[i + 1] * hy * wn_flat * w_z * (1.5f * (1.0f - edge * edge));
+                }
+            }
             float r_diff = fabsf(rough_p - nr_q.w);
             float w_r = expf(-r_diff * 12.0f);
-            float w_s = w_geom * spec_spatial_scale * w_r * expf(-fabsf(ls_p - ls_q) * inv_sig_s);
+            float w_s = w_geom * spec_spatial_scale * w_r * expf(-fabsf(ls_p - ls_q) * iss);
 
             if (isfinite(d_q.x) && isfinite(d_q.y) && isfinite(d_q.z)) {
                 sum_d = fl_add3(sum_d, fl_scale3(d_q, w_d));
@@ -495,6 +638,8 @@ FL_DEVICE float3 fl_agx_lut_eval(const float4* __restrict__ lut, int n, float lo
     return out;
 }
 
+__constant__ int fl_taa_conf_enable = 0;
+
 extern "C" __global__ void fl_remodulate_and_tonemap_kernel(
     int width,
     int height,
@@ -537,6 +682,7 @@ extern "C" __global__ void fl_remodulate_and_tonemap_kernel(
         float3 kd = make_float3(__half2float(kdm[0]), __half2float(kdm[1]), __half2float(kdm[2]));
         float3 f0 = make_float3(__half2float(f0t[0]), __half2float(f0t[1]), __half2float(f0t[2]));
         float3 F_approx = fl_fresnel_schlick(f0, NdotV);
+        if (fl_ms_enable) F_approx = fl_mul3(F_approx, fl_ggx_ms_scale(fmaxf(fl_dot3(sn, wo), 0.0f), fmaxf(nr.w, 0.02f) * fmaxf(nr.w, 0.02f), f0));
 
         float3 di = make_float3(denoised_di_diff[pix].x, denoised_di_diff[pix].y, denoised_di_diff[pix].z);
         float3 id = make_float3(denoised_diff[pix].x, denoised_diff[pix].y, denoised_diff[pix].z);
@@ -592,7 +738,14 @@ extern "C" __global__ void fl_taa_resolve_kernel(
     const float4* __restrict__ prev_pos_depth,
     const float* __restrict__ curr_agx, // [H*W*3]
     const float* __restrict__ prev_taa, // [H*W*3]
-    float* __restrict__ out_taa         // [H*W*3]
+    float* __restrict__ out_taa,        // [H*W*3]
+    const float* __restrict__ hist_len, // temporal history length (static_accum only)
+    int static_accum,
+    float static_max_hist,
+    int taa_v2,                         // 1: Catmull-Rom history + YCoCg variance clipping
+    float taa_alpha_motion,
+    float taa_alpha_still,
+    float taa_gamma
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int num_pixels = width * height;
@@ -608,6 +761,7 @@ extern "C" __global__ void fl_taa_resolve_kernel(
     int px = pix % width;
     int py = pix / width;
     float2 mv = motion_uv[pix];
+    if (static_accum & 1) mv = make_float2(0.0f, 0.0f);
     float prev_u = ((float)px + 0.5f) / (float)width - mv.x;
     float prev_v = ((float)py + 0.5f) / (float)height - mv.y;
 
@@ -664,6 +818,93 @@ extern "C" __global__ void fl_taa_resolve_kernel(
     float d_prv = prev_pos_depth[y0 * width + x0].w;
     bool depth_ok = (d_cur <= 0.0f && d_prv <= 0.0f) || (d_cur > 0.0f && d_prv > 0.0f && fabsf(d_cur - d_prv) / fmaxf(d_cur, 1e-3f) < 0.05f);
 
+    if ((static_accum & 1) && depth_ok) {
+        // Camera still: progressive supersampling over the jittered frames; the host passes the
+        // blend weight (1 / frames since the camera stopped, floored at 1 / window). Only a wide
+        // clamp remains, against lighting changes.
+        float3 wlo = fl_max3(fl_sub3(mu, fl_add3(fl_scale3(sig, 4.0f), make_float3(0.05f, 0.05f, 0.05f))), 0.0f);
+        float3 whi = fl_add3(mu, fl_add3(fl_scale3(sig, 4.0f), make_float3(0.05f, 0.05f, 0.05f)));
+        if (static_accum & 4) hist = fl_temp_clamp3(hist, wlo, whi);
+        float3 res = fl_lerp3(hist, cur, static_max_hist);
+        out_taa[i3 + 0] = fminf(fmaxf(res.x, 0.0f), 1.0f);
+        out_taa[i3 + 1] = fminf(fmaxf(res.y, 0.0f), 1.0f);
+        out_taa[i3 + 2] = fminf(fmaxf(res.z, 0.0f), 1.0f);
+        return;
+    }
+    if (taa_v2) {
+        // Neighbourhood moments in YCoCg
+        auto to_ycocg = [](float3 c) -> float3 {
+            return make_float3(0.25f * c.x + 0.5f * c.y + 0.25f * c.z, 0.5f * c.x - 0.5f * c.z, -0.25f * c.x + 0.5f * c.y - 0.25f * c.z);
+        };
+        auto from_ycocg = [](float3 c) -> float3 {
+            return make_float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+        };
+        float3 ym1 = make_float3(0.0f, 0.0f, 0.0f), ym2 = make_float3(0.0f, 0.0f, 0.0f);
+        int yc = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int qy = py + dy;
+            if (qy < 0 || qy >= height) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                int qx = px + dx;
+                if (qx < 0 || qx >= width) continue;
+                int q3 = (qy * width + qx) * 3;
+                float3 c = to_ycocg(make_float3(curr_agx[q3 + 0], curr_agx[q3 + 1], curr_agx[q3 + 2]));
+                ym1 = fl_add3(ym1, c);
+                ym2 = fl_add3(ym2, fl_mul3(c, c));
+                yc++;
+            }
+        }
+        float yinv = 1.0f / (float)max(yc, 1);
+        float3 ymu = fl_scale3(ym1, yinv);
+        float3 yvar = fl_max3(fl_sub3(fl_scale3(ym2, yinv), fl_mul3(ymu, ymu)), 0.0f);
+        float3 ysig = make_float3(sqrtf(yvar.x), sqrtf(yvar.y), sqrtf(yvar.z));
+
+        // Catmull-Rom (16-tap) history
+        float hx = prev_u * (float)width - 0.5f;
+        float hy = prev_v * (float)height - 0.5f;
+        int bx = (int)floorf(hx), by = (int)floorf(hy);
+        float ttx = hx - (float)bx, tty = hy - (float)by;
+        float wx[4] = { ttx * (-0.5f + ttx * (1.0f - 0.5f * ttx)), 1.0f + ttx * ttx * (-2.5f + 1.5f * ttx),
+                        ttx * (0.5f + ttx * (2.0f - 1.5f * ttx)), ttx * ttx * (-0.5f + 0.5f * ttx) };
+        float wy[4] = { tty * (-0.5f + tty * (1.0f - 0.5f * tty)), 1.0f + tty * tty * (-2.5f + 1.5f * tty),
+                        tty * (0.5f + tty * (2.0f - 1.5f * tty)), tty * tty * (-0.5f + 0.5f * tty) };
+        float3 hcr = make_float3(0.0f, 0.0f, 0.0f);
+        float wsum = 0.0f;
+        for (int j = 0; j < 4; ++j) {
+            int yy = min(max(by - 1 + j, 0), height - 1);
+            for (int i = 0; i < 4; ++i) {
+                int xx = min(max(bx - 1 + i, 0), width - 1);
+                float w = wx[i] * wy[j];
+                hcr = fl_add3(hcr, fl_scale3(read_prev(xx, yy), w));
+                wsum += w;
+            }
+        }
+        hcr = fl_scale3(hcr, 1.0f / fmaxf(wsum, 1e-4f));
+        hcr = make_float3(fminf(fmaxf(hcr.x, 0.0f), 1.0f), fminf(fmaxf(hcr.y, 0.0f), 1.0f), fminf(fmaxf(hcr.z, 0.0f), 1.0f));
+
+        // Clip history towards the neighbourhood mean (AABB of mu +- gamma*sigma in YCoCg)
+        float g = depth_ok ? taa_gamma : 0.75f;
+        float3 yh = to_ycocg(hcr);
+        float3 ext = fl_add3(fl_scale3(ysig, g), make_float3(0.004f, 0.002f, 0.002f));
+        float3 v = fl_sub3(yh, ymu);
+        float mx = fmaxf(fabsf(v.x) / ext.x, fmaxf(fabsf(v.y) / ext.y, fabsf(v.z) / ext.z));
+        if (mx > 1.0f) yh = fl_add3(ymu, fl_scale3(v, 1.0f / mx));
+        float3 hclip = from_ycocg(yh);
+
+        float a = low_motion ? taa_alpha_still : taa_alpha_motion;
+        if (!depth_ok) a = fmaxf(a, 0.5f);
+        // Optional (NeuralConfig.taa_hist_conf): trust TAA history only as far as the temporal denoiser's
+        // four-tap object/normal/depth validation does; newly disoccluded pixels take the current frame.
+        if (fl_taa_conf_enable && !low_motion && hist_len != nullptr) {
+            float conf = fl_clampf((hist_len[pix] - 1.0f) * 0.25f, 0.0f, 1.0f);
+            a = fmaxf(a, 1.0f - conf * (1.0f - taa_alpha_motion));
+        }
+        float3 res = fl_lerp3(hclip, cur, a);
+        out_taa[i3 + 0] = isfinite(res.x) ? fminf(fmaxf(res.x, 0.0f), 1.0f) : cur.x;
+        out_taa[i3 + 1] = isfinite(res.y) ? fminf(fmaxf(res.y, 0.0f), 1.0f) : cur.y;
+        out_taa[i3 + 2] = isfinite(res.z) ? fminf(fmaxf(res.z, 0.0f), 1.0f) : cur.z;
+        return;
+    }
     float k_sig = (low_motion && depth_ok) ? 2.25f : 1.25f;
     float3 pad = fl_add3(fl_scale3(sig, k_sig), make_float3(0.01f, 0.01f, 0.01f));
     float3 lo = fl_max3(fl_sub3(mu, pad), 0.0f);
@@ -684,6 +925,149 @@ extern "C" __global__ void fl_taa_resolve_kernel(
     out_taa[i3 + 0] = resolved.x;
     out_taa[i3 + 1] = resolved.y;
     out_taa[i3 + 2] = resolved.z;
+}
+
+// Temporal upsampling (NeuralConfig.taa_upsample, used when render_scale < 1): replaces the internal-resolution TAA
+// and the bicubic upscale. Every internal pixel's sample sits at its jittered position (recomputed from the
+// G-buffer kernel's RNG); each output pixel gathers the 3x3 nearest internal samples with a Gaussian weight of
+// their distance in output pixels and accumulates them into an output-resolution history (rgb + weight sum).
+// The history weight is capped (cap = expected per-frame weight / blend alpha), so the blend matches TAA's alpha
+// on average while pixels with a nearby sample take more of it. Moving: Catmull-Rom history, YCoCg variance
+// clipping, depth-tested disocclusion. Still camera: history read in place with only a wide clamp.
+extern "C" __global__ void fl_taau_kernel(
+    int in_w, int in_h, int out_w, int out_h,
+    int jit_on, unsigned long long frame_seed, int frame_idx, int still,
+    const float2* __restrict__ motion_uv,       // [in]
+    const float4* __restrict__ pos_depth,       // [in]
+    const float4* __restrict__ prev_pos_depth,  // [in]
+    const float* __restrict__ curr_agx,         // [in_h*in_w*3]
+    const float4* __restrict__ prev_hist,       // [out] rgb + weight
+    float4* __restrict__ out_hist,              // [out]
+    float* __restrict__ out_rgb,                // [out_h*out_w*3]
+    float cap_motion, float cap_still, float gamma, float sigma
+) {
+    int opix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (opix >= out_w * out_h) return;
+    int ox = opix % out_w, oy = opix / out_w;
+    float sx = (float)out_w / (float)in_w, sy = (float)out_h / (float)in_h;
+    float cx = ((float)ox + 0.5f) / sx, cy = ((float)oy + 0.5f) / sy;  // output pixel centre, internal pixel units
+    int bx = (int)floorf(cx), by = (int)floorf(cy);
+    float inv2s2 = 0.5f / fmaxf(sigma * sigma, 1e-4f);
+
+    auto to_ycocg = [](float3 c) -> float3 {
+        return make_float3(0.25f * c.x + 0.5f * c.y + 0.25f * c.z, 0.5f * c.x - 0.5f * c.z, -0.25f * c.x + 0.5f * c.y - 0.25f * c.z);
+    };
+    auto from_ycocg = [](float3 c) -> float3 {
+        return make_float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+    };
+
+    float3 wcol = make_float3(0.0f, 0.0f, 0.0f), m1 = wcol, m2 = wcol;
+    float wsum = 0.0f, wbest = -1.0f;
+    int qbest = min(max(by, 0), in_h - 1) * in_w + min(max(bx, 0), in_w - 1);
+    int cnt = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int qy = by + dy;
+        if (qy < 0 || qy >= in_h) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int qx = bx + dx;
+            if (qx < 0 || qx >= in_w) continue;
+            int q = qy * in_w + qx;
+            float jx = 0.5f, jy = 0.5f;
+            if (jit_on) {
+                FLRNG rng(frame_seed ^ 0xA24BAED4963EE407ULL, (unsigned long long)q);  // as fl_gbuffer: first two draws
+                jx = rng.next_f();
+                jy = rng.next_f();
+            }
+            float ddx = ((float)qx + jx - cx) * sx, ddy = ((float)qy + jy - cy) * sy;
+            float w = __expf(-(ddx * ddx + ddy * ddy) * inv2s2);
+            float3 c = make_float3(curr_agx[q * 3 + 0], curr_agx[q * 3 + 1], curr_agx[q * 3 + 2]);
+            wcol = fl_add3(wcol, fl_scale3(c, w));
+            wsum += w;
+            if (w > wbest) { wbest = w; qbest = q; }
+            float3 y = to_ycocg(c);
+            m1 = fl_add3(m1, y);
+            m2 = fl_add3(m2, fl_mul3(y, y));
+            cnt++;
+        }
+    }
+    float inv_c = 1.0f / (float)max(cnt, 1);
+    float3 ymu = fl_scale3(m1, inv_c);
+    float3 yvar = fl_max3(fl_sub3(fl_scale3(m2, inv_c), fl_mul3(ymu, ymu)), 0.0f);
+    float3 ysig = make_float3(sqrtf(yvar.x), sqrtf(yvar.y), sqrtf(yvar.z));
+
+    float3 hist = make_float3(0.0f, 0.0f, 0.0f);
+    float hw = 0.0f;
+    if (frame_idx > 0) {
+        float2 mv = still ? make_float2(0.0f, 0.0f) : motion_uv[qbest];
+        float pu = ((float)ox + 0.5f) / (float)out_w - mv.x;
+        float pv = ((float)oy + 0.5f) / (float)out_h - mv.y;
+        if (pu >= 0.0f && pu <= 1.0f && pv >= 0.0f && pv <= 1.0f) {
+            float d_cur = pos_depth[qbest].w;
+            // Bilinear four-tap depth confidence: partial history survives near silhouettes, disocclusions drop it.
+            float dfx = pu * (float)in_w - 0.5f, dfy = pv * (float)in_h - 0.5f;
+            int dix = (int)floorf(dfx), diy = (int)floorf(dfy);
+            float dtx = dfx - (float)dix, dty = dfy - (float)diy;
+            float confidence = 0.0f;
+            for (int j = 0; j < 2; ++j) {
+                for (int i = 0; i < 2; ++i) {
+                    int xx = min(max(dix + i, 0), in_w - 1), yy = min(max(diy + j, 0), in_h - 1);
+                    float d = prev_pos_depth[yy * in_w + xx].w;
+                    bool ok = (d_cur <= 0.0f && d <= 0.0f) || (d_cur > 0.0f && d > 0.0f && fabsf(d_cur - d) < 0.05f * d_cur);
+                    if (ok) confidence += (i ? dtx : 1.0f - dtx) * (j ? dty : 1.0f - dty);
+                }
+            }
+            bool depth_ok = confidence > 0.1f;
+            if (still) {
+                float4 h = prev_hist[opix];
+                hist = make_float3(h.x, h.y, h.z);
+                hw = h.w;
+                // wide clamp only (lighting changes)
+                float3 yh = to_ycocg(hist);
+                float3 ext = fl_add3(fl_scale3(ysig, 4.0f), make_float3(0.05f, 0.025f, 0.025f));
+                float3 v = fl_sub3(yh, ymu);
+                float mx = fmaxf(fabsf(v.x) / ext.x, fmaxf(fabsf(v.y) / ext.y, fabsf(v.z) / ext.z));
+                if (mx > 1.0f) { yh = fl_add3(ymu, fl_scale3(v, 1.0f / mx)); hist = from_ycocg(yh); }
+            } else if (depth_ok) {
+                float hx = pu * (float)out_w - 0.5f, hy = pv * (float)out_h - 0.5f;
+                int hbx = (int)floorf(hx), hby = (int)floorf(hy);
+                float tx = hx - (float)hbx, ty = hy - (float)hby;
+                float wx[4] = { tx * (-0.5f + tx * (1.0f - 0.5f * tx)), 1.0f + tx * tx * (-2.5f + 1.5f * tx),
+                                tx * (0.5f + tx * (2.0f - 1.5f * tx)), tx * tx * (-0.5f + 0.5f * tx) };
+                float wy[4] = { ty * (-0.5f + ty * (1.0f - 0.5f * ty)), 1.0f + ty * ty * (-2.5f + 1.5f * ty),
+                                ty * (0.5f + ty * (2.0f - 1.5f * ty)), ty * ty * (-0.5f + 0.5f * ty) };
+                float3 hcr = make_float3(0.0f, 0.0f, 0.0f);
+                float cw = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    int yy = min(max(hby - 1 + j, 0), out_h - 1);
+                    for (int i = 0; i < 4; ++i) {
+                        int xx = min(max(hbx - 1 + i, 0), out_w - 1);
+                        float4 h = prev_hist[yy * out_w + xx];
+                        float ww = wx[i] * wy[j];
+                        hcr = fl_add3(hcr, fl_scale3(make_float3(h.x, h.y, h.z), ww));
+                        cw += ww;
+                    }
+                }
+                hcr = fl_scale3(hcr, 1.0f / fmaxf(cw, 1e-4f));
+                hcr = make_float3(fminf(fmaxf(hcr.x, 0.0f), 1.0f), fminf(fmaxf(hcr.y, 0.0f), 1.0f), fminf(fmaxf(hcr.z, 0.0f), 1.0f));
+                int nx = min(max((int)floorf(hx + 0.5f), 0), out_w - 1), ny = min(max((int)floorf(hy + 0.5f), 0), out_h - 1);
+                hw = prev_hist[ny * out_w + nx].w;
+                float3 yh = to_ycocg(hcr);
+                float3 ext = fl_add3(fl_scale3(ysig, gamma), make_float3(0.004f, 0.002f, 0.002f));
+                float3 v = fl_sub3(yh, ymu);
+                float mx = fmaxf(fabsf(v.x) / ext.x, fmaxf(fabsf(v.y) / ext.y, fabsf(v.z) / ext.z));
+                if (mx > 1.0f) yh = fl_add3(ymu, fl_scale3(v, 1.0f / mx));
+                hist = from_ycocg(yh);
+                hw *= confidence;
+            }
+        }
+    }
+    float cap = still ? cap_still : cap_motion;
+    hw = fminf(hw, fmaxf(cap - wsum, 0.0f));
+    float3 res = fl_scale3(fl_add3(fl_scale3(hist, hw), wcol), 1.0f / fmaxf(hw + wsum, 1e-6f));
+    res = make_float3(fminf(fmaxf(res.x, 0.0f), 1.0f), fminf(fmaxf(res.y, 0.0f), 1.0f), fminf(fmaxf(res.z, 0.0f), 1.0f));
+    if (!isfinite(res.x) || !isfinite(res.y) || !isfinite(res.z)) { res = fl_scale3(wcol, 1.0f / fmaxf(wsum, 1e-6f)); hw = 0.0f; }
+    out_hist[opix] = make_float4(res.x, res.y, res.z, hw + wsum);
+    out_rgb[opix * 3 + 0] = res.x; out_rgb[opix * 3 + 1] = res.y; out_rgb[opix * 3 + 2] = res.z;
 }
 
 #endif // __CUDACC__

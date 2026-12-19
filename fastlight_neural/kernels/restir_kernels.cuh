@@ -35,8 +35,28 @@ struct FLGIReservoir {
 static_assert(sizeof(FLDIReservoir) == 48, "FLDIReservoir must be 48 bytes");
 static_assert(sizeof(FLGIReservoir) == 64, "FLGIReservoir must be 64 bytes");
 
+// Cache-training paths also sample the physical sky's sun disc at every vertex (NeuralConfig.replay_sun).
+// 0, the default, leaves the disc out of those paths entirely (their sky misses exclude it as well).
+__constant__ int fl_replay_sun_enable = 0;
+// NeuralConfig.clamp_px_sample_only: clamp_indirect_px applies to the traced samples only (as Cycles clamps each light
+// contribution), not again to the ReSTIR GI output after reuse. 0, the default, clamps both.
+__constant__ int fl_clamp_px_sample_only = 0;
+// NeuralConfig.smooth_diff_frac: > 0, smooth dark dielectrics (the spec_only_smooth case of the GI trace) sample the diffuse
+// lobe with this probability (mixture pdf) instead of never, so their diffuse is cache + sampled residual. 0 keeps spec only.
+__constant__ float fl_smooth_diff_frac = 0.0f;
+
 FL_DEVICE float3 fl_schlick_approx_nv(float3 f0, float NdotV) {
     return fl_fresnel_schlick(f0, fmaxf(NdotV, 0.05f));
+}
+
+// Cycles-style indirect clamp: scale L so that the pixel contribution (kd*w_diff + F*w_spec)*L has an
+// RGB sum of at most clamp_px (Cycles' film_clamp_light uses reduce_add(|L|) on the contribution).
+FL_DEVICE float3 fl_clamp_pixel_contrib(float3 L, float3 w_diff, float3 w_spec, float3 kd, float3 Fv, float clamp_px) {
+    if (clamp_px <= 0.0f) return L;
+    float3 wp = fl_add3(fl_mul3(kd, w_diff), fl_mul3(Fv, w_spec));
+    float sum = fabsf(wp.x * L.x) + fabsf(wp.y * L.y) + fabsf(wp.z * L.z);
+    if (!isfinite(sum)) return make_float3(0.0f, 0.0f, 0.0f);
+    return (sum > clamp_px) ? fl_scale3(L, clamp_px / sum) : L;
 }
 
 FL_DEVICE void fl_eval_demod_weights(
@@ -65,6 +85,8 @@ FL_DEVICE void fl_eval_demod_weights(
         (F.y / fmaxf(F_approx.y, 0.02f)) * spec_raw,
         (F.z / fmaxf(F_approx.z, 0.02f)) * spec_raw
     );
+    if (fl_diel_diff_enable) F = fl_fresnel_schlick(fl_diffuse_f0(f0), VdotH);
+    if (fl_diel_layer_enable) F = fl_diel_layer_E(fl_diffuse_f0(f0), sqrtf(fmaxf(alpha, 0.0f)), NdotV);
     out_diff_demod = fl_scale3(make_float3(1.0f - F.x, 1.0f - F.y, 1.0f - F.z), NdotL / FL_PI);
 }
 
@@ -74,6 +96,7 @@ FL_DEVICE float3 fl_eval_bsdf_total_from_gbuf(
     float3 d_dem, s_dem;
     fl_eval_demod_weights(shading_n, wo, wi, f0, alpha, d_dem, s_dem);
     float3 F_approx = fl_schlick_approx_nv(f0, fl_dot3(shading_n, wo));
+    if (fl_ms_enable) F_approx = fl_mul3(F_approx, fl_ggx_ms_scale(fl_dot3(shading_n, wo), alpha, f0));
     return fl_add3(fl_mul3(kd, d_dem), fl_mul3(F_approx, s_dem));
 }
 
@@ -159,16 +182,28 @@ extern "C" __global__ void fl_primary_gbuffer_kernel(
     int py = pix / width;
 
     FLRNG rng(seed ^ 0xA24BAED4963EE407ULL, (unsigned long long)pix);
-    float jx = use_jitter ? rng.next_f() : 0.5f;
-    float jy = use_jitter ? rng.next_f() : 0.5f;
+    // use_jitter bit flags: 1 = jitter, 2 = motion measured at the jittered sample (so a static
+    // camera gives zero motion), 4 = Blackman-Harris 1.5 px pixel filter (Cycles' default film filter).
+    const int jit_on = use_jitter & 1;
+    const int mv_at_sample = (use_jitter >> 1) & 1;
+    const int jit_bh = (use_jitter >> 2) & 1;
+    float jx = jit_on ? rng.next_f() : 0.5f;
+    float jy = jit_on ? rng.next_f() : 0.5f;
+    if (jit_on && jit_bh) {
+        // Gaussian with the per-axis std of Blackman-Harris over 1.5 px (0.208 px), truncated to its support.
+        float r = sqrtf(-2.0f * logf(fmaxf(jx, 1e-7f))) * 0.2078f;
+        float a = 2.0f * FL_PI * jy;
+        jx = 0.5f + fl_clampf(r * cosf(a), -0.75f, 0.75f);
+        jy = 0.5f + fl_clampf(r * sinf(a), -0.75f, 0.75f);
+    }
 
     float3 orig, dir;
     fl_generate_camera_ray(cam, px, py, jx, jy, orig, dir);
 
     FLHit hit = fl_bvh_closest_hit(num_tris, nodes, positions, indices, orig, dir, 1e-4f, 1e8f);
 
-    float curr_u = ((float)px + 0.5f) / (float)width;
-    float curr_v = ((float)py + 0.5f) / (float)height;
+    float curr_u = ((float)px + (mv_at_sample ? jx : 0.5f)) / (float)width;
+    float curr_v = ((float)py + (mv_at_sample ? jy : 0.5f)) / (float)height;
 
     if (!hit.hit) {
         float3 env_L = fl_sanitize3(fl_eval_env_v2(dir, env, env_map, true), 1e7f);
@@ -251,11 +286,14 @@ extern "C" __global__ void fl_restir_di_initial_kernel(
     const half* __restrict__ f0_trans,
     FLDIReservoir* __restrict__ out_res,
     float4* __restrict__ out_sun_diff,
-    float4* __restrict__ out_sun_spec
+    float4* __restrict__ out_sun_spec,
+    float4* __restrict__ out_lamp_diff,    // non-null: diffuse from non-sun analytic lamps goes here (filtered path)
+    int defer_vis                          // 1: keep the initial reservoir unshadowed; visibility is tested once at shading
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int num_pixels = width * height;
     if (pix >= num_pixels) return;
+    if (out_lamp_diff) out_lamp_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     FLDIReservoir r;
     r.kind = -1; r.idx = -1;
@@ -293,6 +331,7 @@ extern "C" __global__ void fl_restir_di_initial_kernel(
     //    (prevents high-radiance lights from starving sky/other lamps in unshadowed RIS)
     float3 sun_d = make_float3(0.0f, 0.0f, 0.0f);
     float3 sun_s = make_float3(0.0f, 0.0f, 0.0f);
+    float3 lamp_d = make_float3(0.0f, 0.0f, 0.0f);
     bool eval_all_analytic = (num_lights <= 3) && (num_pixels <= 1200000);
 
     for (int li = 0; li < num_lights; ++li) {
@@ -306,7 +345,8 @@ extern "C" __global__ void fl_restir_di_initial_kernel(
                 fl_eval_demod_weights(sn, wo, l_wi, f0, alpha, dd, sd);
                 float tmax = l_inf ? 1e8f : fmaxf(l_dist - 3e-4f, 1e-4f);
                 if (!fl_bvh_any_hit(num_tris, nodes, positions, indices, shadow_orig, l_wi, 1e-4f, tmax)) {
-                    sun_d = fl_add3(sun_d, fl_scale3(fl_mul3(dd, l_rad), 1.0f / l_pdf));
+                    if (out_lamp_diff && lights[li].type != 1) lamp_d = fl_add3(lamp_d, fl_scale3(fl_mul3(dd, l_rad), 1.0f / l_pdf));
+                    else sun_d = fl_add3(sun_d, fl_scale3(fl_mul3(dd, l_rad), 1.0f / l_pdf));
                     sun_s = fl_add3(sun_s, fl_scale3(fl_mul3(sd, l_rad), 1.0f / l_pdf));
                 }
             }
@@ -348,6 +388,7 @@ extern "C" __global__ void fl_restir_di_initial_kernel(
 
     out_sun_diff[pix] = make_float4(sun_d.x, sun_d.y, sun_d.z, 0.0f);
     out_sun_spec[pix] = make_float4(sun_s.x, sun_s.y, sun_s.z, 0.0f);
+    if (out_lamp_diff) out_lamp_diff[pix] = make_float4(lamp_d.x, lamp_d.y, lamp_d.z, 0.0f);
 
     // 2. Count remaining analytic lights (if > 3) + emissive + sky/HDRI categories for ReSTIR DI
     int num_local_lights = 0;
@@ -490,7 +531,7 @@ extern "C" __global__ void fl_restir_di_initial_kernel(
         r.W = r.w_sum / (fmaxf((float)r.M, 1.0f) * r.target_pdf);
         // Validate visibility for the 1 winning candidate
         float tmax = best_is_inf ? 1e8f : fmaxf(best_dist - 3e-4f, 1e-4f);
-        if (fl_bvh_any_hit(num_tris, nodes, positions, indices, shadow_orig, best_wi, 1e-4f, tmax)) {
+        if (!defer_vis && fl_bvh_any_hit(num_tris, nodes, positions, indices, shadow_orig, best_wi, 1e-4f, tmax)) {
             r.W = 0.0f;
             r.w_sum = 0.0f;
         }
@@ -528,6 +569,18 @@ FL_DEVICE bool fl_di_sample_dir_and_phat(
     return isfinite(out_phat) && out_phat > 0.0f;
 }
 
+// Reconnection Jacobian for reusing a finite-lamp sample (kind 0: point/area lamp point x_l) from a reservoir made at
+// src_pos at dst_pos, in solid angle: |x_l - src|^2 / |x_l - dst|^2 (the emitter cosine ratio is taken as 1: point
+// lamps are small disks facing the shading point). Other kinds (sky, emissive triangles) return 1, as before.
+FL_DEVICE float fl_di_reuse_jac(const FLDIReservoir& s, float3 src_pos, float3 dst_pos) {
+    if (s.kind != 0) return 1.0f;
+    float3 a = make_float3(s.px - src_pos.x, s.py - src_pos.y, s.pz - src_pos.z);
+    float3 b = make_float3(s.px - dst_pos.x, s.py - dst_pos.y, s.pz - dst_pos.z);
+    float db = fl_dot3(b, b);
+    if (db <= 1e-10f) return 0.0f;
+    return fl_dot3(a, a) / db;
+}
+
 extern "C" __global__ void fl_restir_di_reuse_shade_kernel(
     int width,
     int height,
@@ -554,7 +607,10 @@ extern "C" __global__ void fl_restir_di_reuse_shade_kernel(
     const float4* __restrict__ sun_spec,
     FLDIReservoir* __restrict__ out_res,
     float4* __restrict__ out_diff_di,
-    float4* __restrict__ out_spec_di
+    float4* __restrict__ out_spec_di,
+    int defer_vis,                         // 1: test visibility of the final winner only; stored history stays unshadowed
+    int sky_gate,                          // 1 (match_sky_mis): pixels that skip sky DI (rough < 0.14) take no reused sky samples
+    int di_jac                             // 1 (di_jacobian): reused finite-lamp samples get the distance Jacobian
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int num_pixels = width * height;
@@ -610,10 +666,11 @@ extern "C" __global__ void fl_restir_di_reuse_shade_kernel(
                 if (pr.M > 0) {
                     int m_clamped = min(pr.M, 16);
                     r.M += m_clamped;
-                    if (pr.kind >= 0 && pr.W > 0.0f) {
+                    if (pr.kind >= 0 && pr.W > 0.0f && !(sky_gate && nr4.w < 0.14f && pr.kind == 2)) {
                         float3 twi; float tdist; int tinf; float p_hat;
                         if (fl_di_sample_dir_and_phat(pr, shadow_orig, gn, sn, kd, f0, alpha, wo, twi, tdist, tinf, p_hat)) {
                             float w_prev = p_hat * pr.W * (float)m_clamped;
+                            if (di_jac) w_prev *= fl_di_reuse_jac(pr, make_float3(qpd.x, qpd.y, qpd.z), pos);
                             r.w_sum += w_prev;
                             if (rng.next_f() * r.w_sum < w_prev) {
                                 r.kind = pr.kind;
@@ -653,10 +710,11 @@ extern "C" __global__ void fl_restir_di_reuse_shade_kernel(
 
             int m_n = min(nr.M, 8);
             r.M += m_n;
-            if (nr.kind >= 0 && nr.W > 0.0f) {
+            if (nr.kind >= 0 && nr.W > 0.0f && !(sky_gate && nr4.w < 0.14f && nr.kind == 2)) {
                 float3 nwi; float ndist; int ninf; float p_hat;
                 if (fl_di_sample_dir_and_phat(nr, shadow_orig, gn, sn, kd, f0, alpha, wo, nwi, ndist, ninf, p_hat)) {
                     float w_n = p_hat * nr.W * (float)m_n;
+                    if (di_jac) w_n *= fl_di_reuse_jac(nr, make_float3(npd.x, npd.y, npd.z), pos);
                     r.w_sum += w_n;
                     if (rng.next_f() * r.w_sum < w_n) {
                         r.kind = nr.kind;
@@ -691,12 +749,14 @@ extern "C" __global__ void fl_restir_di_reuse_shade_kernel(
         float3 wi; float dist; int is_inf; float p_hat;
         if (fl_di_sample_dir_and_phat(r, shadow_orig, gn, sn, kd, f0, alpha, wo, wi, dist, is_inf, p_hat)) {
             bool visible = true;
-            if (adopted_neighbor) {
+            if (defer_vis || adopted_neighbor) {
                 float tmax = is_inf ? 1e8f : fmaxf(dist - 3e-4f, 1e-4f);
                 if (fl_bvh_any_hit(num_tris, nodes, positions, indices, shadow_orig, wi, 1e-4f, tmax)) {
                     visible = false;
-                    r.W = 0.0f;
-                    r.w_sum = 0.0f;
+                    if (!defer_vis) {
+                        r.W = 0.0f;
+                        r.w_sum = 0.0f;
+                    }
                 }
             }
             if (visible) {
@@ -720,282 +780,20 @@ extern "C" __global__ void fl_restir_di_reuse_shade_kernel(
 // ---------------------------------------------------------------------------
 // 4. GI 1st-Bounce Trace + Secondary Hit NEE (Outputs x1 G-buf for NIRC)
 // ---------------------------------------------------------------------------
-extern "C" __global__ void fl_gi_trace_and_nee_kernel(
-    int width,
-    int height,
-    int enable_nirc,
-    float guide_strength,
-    float sample_clamp_indirect,
-    unsigned long long seed,
-    int num_tris,
-    const FLBVHNode* __restrict__ nodes,
-    const float* __restrict__ positions,
-    const float* __restrict__ normals,
-    const float* __restrict__ tangents,
-    const float* __restrict__ uvs,
-    const unsigned int* __restrict__ indices,
-    const unsigned int* __restrict__ tri_mat_ids,
-    const unsigned int* __restrict__ tri_obj_ids,
-    const FLMaterial* __restrict__ materials,
-    const float* __restrict__ tex_data,
-    const FLTexInfo* __restrict__ tex_info,
-    int num_lights,
-    const FLLight* __restrict__ lights,
-    int num_emissive,
-    const unsigned int* __restrict__ em_tri_indices,
-    const float* __restrict__ em_tri_cdf,
-    const float* __restrict__ tri_em_pmf_per_area,
-    const FLEnv env,
-    const float* __restrict__ env_map,
-    const float* __restrict__ env_marginal_cdf,
-    const float* __restrict__ env_cond_cdf,
-    const FLCamera cam,
-    const float4* __restrict__ pos_depth,
-    const float4* __restrict__ gnorm_obj,
-    const float4* __restrict__ snorm_rough,
-    const half* __restrict__ kd_metal,
-    const half* __restrict__ f0_trans,
-    const half* __restrict__ nirc_q0_cells, // [N_pad, 64] or null
-    float4* __restrict__ out_x1_pos_depth,
-    float4* __restrict__ out_x1_snorm_rough,
-    float4* __restrict__ out_x1_wo,
-    float4* __restrict__ out_x1_direct,      // L_emit1 + D(x1) (or env if miss)
-    half* __restrict__ out_x1_kd_f0_pack,    // [N, 8] half: kd(3), metal(1), f0(3), rough(1)
-    float4* __restrict__ out_gi_wi_pdf,      // wi.xyz, pdf_wi
-    float4* __restrict__ out_gi_w_diff,      // W_diff_demod.xyz, bin_0
-    float4* __restrict__ out_gi_w_spec       // W_spec_demod.xyz, inv_guide
+// One-sample NEE at a secondary vertex: one light category picked uniformly, MIS against
+// the vertex BSDF (as at x1 of the GI trace). Returns the MIS-weighted direct radiance.
+FL_DEVICE float3 fl_gi_vertex_nee(
+    const FLSurfaceSample& s1, float3 wo1, FLRNG& rng,
+    int num_tris, const FLBVHNode* __restrict__ nodes, const float* __restrict__ positions,
+    const float* __restrict__ uvs, const unsigned int* __restrict__ indices,
+    const unsigned int* __restrict__ tri_mat_ids, const FLMaterial* __restrict__ materials,
+    const float* __restrict__ tex_data, const FLTexInfo* __restrict__ tex_info,
+    int num_lights, const FLLight* __restrict__ lights,
+    int num_emissive, const unsigned int* __restrict__ em_tri_indices, const float* __restrict__ em_tri_cdf,
+    const FLEnv& env, const float* __restrict__ env_map,
+    const float* __restrict__ env_marginal_cdf, const float* __restrict__ env_cond_cdf
 ) {
-    int pix = blockIdx.x * blockDim.x + threadIdx.x;
-    int num_pixels = width * height;
-    if (pix >= num_pixels) return;
-
-    float4 pd = pos_depth[pix];
-    if (pd.w <= 0.0f || pd.w > 1e5f) {
-        out_x1_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
-        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
-        out_x1_wo[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
-        out_x1_direct[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        out_gi_wi_pdf[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
-        out_gi_w_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
-        out_gi_w_spec[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
-        return;
-    }
-
-    float3 pos = make_float3(pd.x, pd.y, pd.z);
-    float4 gn4 = gnorm_obj[pix];
-    float3 gn = make_float3(gn4.x, gn4.y, gn4.z);
-    float4 nr4 = snorm_rough[pix];
-    float3 sn = make_float3(nr4.x, nr4.y, nr4.z);
-    float rough = nr4.w;
-    float alpha = rough * rough;
-
-    const half* kdm = kd_metal + (size_t)pix * 4;
-    const half* f0t = f0_trans + (size_t)pix * 4;
-    float3 kd = make_float3(__half2float(kdm[0]), __half2float(kdm[1]), __half2float(kdm[2]));
-    float metallic = __half2float(kdm[3]);
-    float3 f0 = make_float3(__half2float(f0t[0]), __half2float(f0t[1]), __half2float(f0t[2]));
-    float3 wo = fl_safe_norm3(make_float3(cam.pos_x - pos.x, cam.pos_y - pos.y, cam.pos_z - pos.z));
-
-    FLRNG rng(seed ^ 0x517CC1B727220A95ULL, (unsigned long long)pix);
-
-    float lum_d = fl_luminance(kd);
-    float lum_s = fl_luminance(f0) + 0.04f;
-    float tot = lum_d + lum_s;
-    float p_diff = (tot <= 1e-6f) ? 0.5f : fl_clampf(lum_d / tot, 0.05f, 0.95f);
-    if (metallic > 0.99f || lum_d < 1e-5f) p_diff = 0.0f;
-    bool spec_only_smooth = (enable_nirc != 0) && (rough < 0.14f) && (lum_d < 0.12f);
-    if (spec_only_smooth) p_diff = 0.0f;
-
-    float3 T, B;
-    fl_onb(sn, T, B);
-
-    float u0 = rng.next_f();
-    float u1 = rng.next_f();
-    float u2 = rng.next_f();
-
-    float3 wi;
-    float inv_guide = 1.0f;
-    if (u0 < p_diff) {
-        // Diffuse lobe: cosine-weighted hemisphere (optionally guided by NIRC 16-cell logits)
-        if (enable_nirc && nirc_q0_cells != nullptr && guide_strength > 0.0f) {
-            const FLNircCell* cells = (const FLNircCell*)(nirc_q0_cells + (size_t)pix * 64);
-            float cdf[16];
-            float total_m = 0.0f;
-            #pragma unroll
-            for (int b = 0; b < 16; ++b) {
-                float logit = fl_clampf(__half2float(cells[b].logit), -6.0f, 6.0f);
-                total_m += 0.01f + expf(logit);
-                cdf[b] = total_m;
-            }
-            float s_g = fl_clampf(guide_strength, 0.0f, 0.85f);
-            int bin = 0;
-            float prev_c = 0.0f, curr_c = 1.0f;
-            #pragma unroll
-            for (int b = 0; b < 16; ++b) {
-                float c_val = (1.0f - s_g) * ((float)(b + 1) * (1.0f / 16.0f)) + s_g * (cdf[b] / total_m);
-                if (u1 >= c_val && b < 15) {
-                    bin = b + 1;
-                    prev_c = c_val;
-                } else if (b == bin) {
-                    curr_c = (b == 15) ? 1.0f : c_val;
-                }
-            }
-            float span = fmaxf(curr_c - prev_c, 1e-4f);
-            inv_guide = 1.0f / (16.0f * span);
-            float uc = ((float)(bin >> 2) + fl_clampf((u1 - prev_c) / span, 0.0f, 0.9999f)) * 0.25f;
-            float vc = ((float)(bin & 3) + u2) * 0.25f;
-            float cos_t = sqrtf(fl_clampf(uc, 0.0f, 1.0f));
-            float sin_t = sqrtf(fmaxf(0.0f, 1.0f - uc));
-            float phi = 2.0f * FL_PI * vc;
-            wi = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(T, sin_t * cosf(phi)), fl_scale3(B, sin_t * sinf(phi))), fl_scale3(sn, cos_t)));
-        } else {
-            float r_c = sqrtf(u1);
-            float phi = 2.0f * FL_PI * u2;
-            float lx = r_c * cosf(phi);
-            float ly = r_c * sinf(phi);
-            float lz = sqrtf(fmaxf(0.0f, 1.0f - u1));
-            wi = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(T, lx), fl_scale3(B, ly)), fl_scale3(sn, lz)));
-        }
-    } else {
-        // Specular GGX VNDF
-        float3 wo_loc = make_float3(fl_dot3(wo, T), fl_dot3(wo, B), fl_dot3(wo, sn));
-        float3 h_loc = fl_sample_ggx_vndf_local(wo_loc, alpha, u1, u2);
-        float3 h = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(T, h_loc.x), fl_scale3(B, h_loc.y)), fl_scale3(sn, h_loc.z)));
-        wi = fl_safe_norm3(fl_sub3(fl_scale3(h, 2.0f * fl_dot3(wo, h)), wo));
-    }
-
-    if (fl_dot3(sn, wi) <= 0.0f || fl_dot3(gn, wi) <= 0.0f) {
-        out_x1_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
-        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
-        out_x1_wo[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
-        out_x1_direct[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        out_gi_wi_pdf[pix] = make_float4(wi.x, wi.y, wi.z, 0.0f);
-        out_gi_w_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
-        out_gi_w_spec[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
-        return;
-    }
-
-    float pdf_b = spec_only_smooth
-        ? fl_pdf_bsdf_gbuf(sn, make_float3(0.0f, 0.0f, 0.0f), f0, alpha, 1.0f, wo, wi)
-        : fl_pdf_bsdf_gbuf(sn, kd, f0, alpha, metallic, wo, wi);
-    if (pdf_b <= 1e-10f) {
-        out_x1_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
-        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
-        out_x1_wo[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
-        out_x1_direct[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        out_gi_wi_pdf[pix] = make_float4(wi.x, wi.y, wi.z, 0.0f);
-        out_gi_w_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
-        out_gi_w_spec[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
-        return;
-    }
-
-    int bin_0 = fl_nirc_dir_to_cell(wi, T, B, sn);
-    float guide_scale = 1.0f / fmaxf(inv_guide, 1e-4f);
-    if (u0 >= p_diff && enable_nirc && nirc_q0_cells != nullptr && guide_strength > 0.0f && p_diff > 0.0f) {
-        const FLNircCell* cells = (const FLNircCell*)(nirc_q0_cells + (size_t)pix * 64);
-        float total_m = 0.0f;
-        float bin_m = 0.0f;
-        #pragma unroll
-        for (int b = 0; b < 16; ++b) {
-            float logit = fl_clampf(__half2float(cells[b].logit), -6.0f, 6.0f);
-            float mv = 0.01f + expf(logit);
-            total_m += mv;
-            if (b == bin_0) bin_m = mv;
-        }
-        float s_g = fl_clampf(guide_strength, 0.0f, 0.85f);
-        float p_bin = (1.0f - s_g) * (1.0f / 16.0f) + s_g * (bin_m / fmaxf(total_m, 1e-6f));
-        guide_scale = 16.0f * p_bin;
-    }
-    float pdf_d_part = (spec_only_smooth || metallic > 0.99f || lum_d < 1e-5f) ? 0.0f : (p_diff * (fl_dot3(sn, wi) / FL_PI) * guide_scale);
-    float pdf_s_part = spec_only_smooth ? pdf_b : fmaxf(pdf_b - p_diff * (fl_dot3(sn, wi) / FL_PI), 0.0f);
-    float eff_pdf = pdf_d_part + pdf_s_part;
-    float3 dd, sd;
-    fl_eval_demod_weights(sn, wo, wi, f0, alpha, dd, sd);
-    float3 w_diff = spec_only_smooth ? make_float3(0.0f, 0.0f, 0.0f) : fl_scale3(dd, 1.0f / fmaxf(eff_pdf, 1e-8f));
-    float3 w_spec = fl_scale3(sd, 1.0f / fmaxf(eff_pdf, 1e-8f));
-
-    out_gi_wi_pdf[pix] = make_float4(wi.x, wi.y, wi.z, eff_pdf);
-    out_gi_w_diff[pix] = make_float4(w_diff.x, w_diff.y, w_diff.z, (float)bin_0);
-    out_gi_w_spec[pix] = make_float4(w_spec.x, w_spec.y, w_spec.z, inv_guide);
-
-    // Trace indirect bounce ray
-    float3 bounce_orig = fl_offset_ray(pos, gn, 1.0f);
-    FLHit hit1 = fl_bvh_closest_hit(num_tris, nodes, positions, indices, bounce_orig, wi, 1e-4f, 1e8f);
-
-    if (!hit1.hit) {
-        // Environment miss: apply MIS with NEE (except near-mirror where pdf_b is huge)
-        float3 env_L = fl_eval_env_v2(wi, env, env_map, false);
-        float3 L_miss = env_L;
-        if (env.mode == 1) {
-            float pdf_sky_nee = (wi.z > 0.0f) ? (1.0f / (2.0f * FL_PI)) : 0.0f;
-            float w_sky = (pdf_sky_nee > 0.0f) ? fl_power_heuristic(eff_pdf, pdf_sky_nee) : 1.0f;
-            L_miss = fl_scale3(env_L, w_sky);
-            if (env.sun_disc != 0 && wi.z > -0.02f) {
-                float3 sdir = fl_safe_norm3(make_float3(env.sun_x, env.sun_y, env.sun_z));
-                float half_ang = 0.5f * fmaxf(env.sun_ang_diam, 1e-4f);
-                float cos_max = cosf(half_ang);
-                float cos_g = fl_dot3(wi, sdir);
-                if (cos_g >= cos_max) {
-                    float omega = fmaxf(2.0f * FL_PI * (1.0f - cos_max), 1e-9f);
-                    float pdf_sun = 1.0f / omega;
-                    float w_sun = fl_power_heuristic(eff_pdf, pdf_sun);
-                    float3 beam = fl_sky_sun_beam_irradiance(env);
-                    float edge = fl_clampf((cos_g - cos_max) / fmaxf(1.0f - cos_max, 1e-9f), 0.0f, 1.0f);
-                    float limb = 0.85f + 0.225f * sqrtf(edge);
-                    L_miss = fl_add3(L_miss, fl_scale3(beam, (limb / omega) * w_sun));
-                }
-            }
-        } else if (env.mode == 2 && env_map && env_marginal_cdf && env_cond_cdf) {
-            float3 d = fl_safe_norm3(wi);
-            float phi = atan2f(d.x, d.y);
-            float u = (phi / (2.0f * FL_PI)) + 0.5f; u -= floorf(u);
-            float theta = acosf(fl_clampf(d.z, -1.0f, 1.0f));
-            float v = fl_clampf(theta / FL_PI, 0.0f, 1.0f);
-            int hw = env.hdri_width, hh = env.hdri_height;
-            int row = min(max((int)(v * hh), 0), hh - 1);
-            int col = min(max((int)(u * hw), 0), hw - 1);
-            float m_prev = (row > 0) ? env_marginal_cdf[row - 1] : 0.0f;
-            float pmf_r = fmaxf(env_marginal_cdf[row] - m_prev, 1e-12f);
-            const float* crow = env_cond_cdf + row * hw;
-            float c_prev = (col > 0) ? crow[col - 1] : 0.0f;
-            float pmf_c = fmaxf(crow[col] - c_prev, 1e-12f);
-            float pdf_hdri = (pmf_r * pmf_c * (float)(hw * hh)) / (2.0f * FL_PI * FL_PI * fmaxf(sinf(theta), 1e-6f));
-            L_miss = fl_scale3(env_L, fl_power_heuristic(eff_pdf, pdf_hdri));
-        }
-        L_miss = fl_sanitize3(L_miss, sample_clamp_indirect);
-        out_x1_pos_depth[pix] = make_float4(wi.x, wi.y, wi.z, -2.0f); // -2 marks env miss
-        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
-        out_x1_wo[pix] = make_float4(-wi.x, -wi.y, -wi.z, 0.0f);
-        out_x1_direct[pix] = make_float4(L_miss.x, L_miss.y, L_miss.z, 0.0f);
-        return;
-    }
-
-    float3 wo1 = fl_scale3(wi, -1.0f);
-    FLSurfaceSample s1 = fl_eval_surface(
-        hit1, wo1,
-        positions, normals, tangents, uvs, indices,
-        tri_mat_ids, tri_obj_ids, materials,
-        tex_data, tex_info
-    );
-
     float3 L1 = make_float3(0.0f, 0.0f, 0.0f);
-    if (s1.emission.x > 0.0f || s1.emission.y > 0.0f || s1.emission.z > 0.0f) {
-        if (num_emissive <= 0) {
-            L1 = s1.emission;
-        } else {
-            float pmf_per_area = tri_em_pmf_per_area[hit1.tri_id];
-            if (pmf_per_area > 0.0f) {
-                float cos_l = s1.double_sided ? fabsf(fl_dot3(s1.geom_n, wo1)) : fmaxf(fl_dot3(s1.geom_n, wo1), 0.0f);
-                float pdf_em_sa = (cos_l > 1e-6f) ? (pmf_per_area * hit1.t * hit1.t / cos_l) : 0.0f;
-                float w_b = fl_power_heuristic(eff_pdf, pdf_em_sa);
-                L1 = fl_scale3(s1.emission, w_b);
-            } else {
-                L1 = s1.emission;
-            }
-        }
-    }
-
-    // Direct NEE at secondary hit x1 (sample 1 active category to keep trace fast at 1080p)
     float3 sh_orig1 = fl_offset_ray(s1.pos, s1.geom_n, 1.0f);
     int has_l1 = (num_lights > 0) ? 1 : 0;
     int has_e1 = (num_emissive > 0) ? 1 : 0;
@@ -1101,10 +899,407 @@ extern "C" __global__ void fl_gi_trace_and_nee_kernel(
             }
         }
     }
+    return L1;
+}
+
+// Environment radiance for a BSDF-sampled ray that escaped, MIS-weighted against the
+// environment NEE used at the vertex it left (same weights as the primary GI miss).
+FL_DEVICE float3 fl_gi_env_miss_mis(
+    float3 wi, float bsdf_pdf, const FLEnv& env, const float* __restrict__ env_map,
+    const float* __restrict__ env_marginal_cdf, const float* __restrict__ env_cond_cdf
+) {
+    float3 env_L = fl_eval_env_v2(wi, env, env_map, false);
+    float3 L_miss = env_L;
+    if (env.mode == 1) {
+        float pdf_sky_nee = (wi.z > 0.0f) ? (1.0f / (2.0f * FL_PI)) : 0.0f;
+        float w_sky = (pdf_sky_nee > 0.0f) ? fl_power_heuristic(bsdf_pdf, pdf_sky_nee) : 1.0f;
+        L_miss = fl_scale3(env_L, w_sky);
+        if (env.sun_disc != 0 && wi.z > -0.02f) {
+            float3 sdir = fl_safe_norm3(make_float3(env.sun_x, env.sun_y, env.sun_z));
+            float half_ang = 0.5f * fmaxf(env.sun_ang_diam, 1e-4f);
+            float cos_max = cosf(half_ang);
+            float cos_g = fl_dot3(wi, sdir);
+            if (cos_g >= cos_max) {
+                float omega = fmaxf(2.0f * FL_PI * (1.0f - cos_max), 1e-9f);
+                float w_sun = fl_power_heuristic(bsdf_pdf, 1.0f / omega);
+                float3 beam = fl_sky_sun_beam_irradiance(env);
+                float edge = fl_clampf((cos_g - cos_max) / fmaxf(1.0f - cos_max, 1e-9f), 0.0f, 1.0f);
+                float limb = 0.85f + 0.225f * sqrtf(edge);
+                L_miss = fl_add3(L_miss, fl_scale3(beam, (limb / omega) * w_sun));
+            }
+        }
+    } else if (env.mode == 2 && env_map && env_marginal_cdf && env_cond_cdf) {
+        float3 d = fl_safe_norm3(wi);
+        float phi = atan2f(d.x, d.y);
+        float u = (phi / (2.0f * FL_PI)) + 0.5f; u -= floorf(u);
+        float theta = acosf(fl_clampf(d.z, -1.0f, 1.0f));
+        float v = fl_clampf(theta / FL_PI, 0.0f, 1.0f);
+        int hw = env.hdri_width, hh = env.hdri_height;
+        int row = min(max((int)(v * hh), 0), hh - 1);
+        int col = min(max((int)(u * hw), 0), hw - 1);
+        float m_prev = (row > 0) ? env_marginal_cdf[row - 1] : 0.0f;
+        float pmf_r = fmaxf(env_marginal_cdf[row] - m_prev, 1e-12f);
+        const float* crow = env_cond_cdf + row * hw;
+        float c_prev = (col > 0) ? crow[col - 1] : 0.0f;
+        float pmf_c = fmaxf(crow[col] - c_prev, 1e-12f);
+        float pdf_hdri = (pmf_r * pmf_c * (float)(hw * hh)) / (2.0f * FL_PI * FL_PI * fmaxf(sinf(theta), 1e-6f));
+        L_miss = fl_scale3(env_L, fl_power_heuristic(bsdf_pdf, pdf_hdri));
+    }
+    return L_miss;
+}
+
+extern "C" __global__ void fl_gi_trace_and_nee_kernel(
+    int width,
+    int height,
+    int enable_nirc,
+    float guide_strength,
+    float sample_clamp_indirect,
+    unsigned long long seed,
+    int num_tris,
+    const FLBVHNode* __restrict__ nodes,
+    const float* __restrict__ positions,
+    const float* __restrict__ normals,
+    const float* __restrict__ tangents,
+    const float* __restrict__ uvs,
+    const unsigned int* __restrict__ indices,
+    const unsigned int* __restrict__ tri_mat_ids,
+    const unsigned int* __restrict__ tri_obj_ids,
+    const FLMaterial* __restrict__ materials,
+    const float* __restrict__ tex_data,
+    const FLTexInfo* __restrict__ tex_info,
+    int num_lights,
+    const FLLight* __restrict__ lights,
+    int num_emissive,
+    const unsigned int* __restrict__ em_tri_indices,
+    const float* __restrict__ em_tri_cdf,
+    const float* __restrict__ tri_em_pmf_per_area,
+    const FLEnv env,
+    const float* __restrict__ env_map,
+    const float* __restrict__ env_marginal_cdf,
+    const float* __restrict__ env_cond_cdf,
+    const FLCamera cam,
+    const float4* __restrict__ pos_depth,
+    const float4* __restrict__ gnorm_obj,
+    const float4* __restrict__ snorm_rough,
+    const half* __restrict__ kd_metal,
+    const half* __restrict__ f0_trans,
+    const half* __restrict__ nirc_q0_cells, // [N_pad, 64] or null
+    float4* __restrict__ out_x1_pos_depth,
+    float4* __restrict__ out_x1_snorm_rough,
+    float4* __restrict__ out_x1_wo,
+    float4* __restrict__ out_x1_direct,      // L_emit1 + D(x1) (or env if miss)
+    half* __restrict__ out_x1_kd_f0_pack,    // [N, 8] half: kd(3), metal(1), f0(3), rough(1)
+    float4* __restrict__ out_gi_wi_pdf,      // wi.xyz, pdf_wi
+    float4* __restrict__ out_gi_w_diff,      // W_diff_demod.xyz, bin_0
+    float4* __restrict__ out_gi_w_spec,      // W_spec_demod.xyz, inv_guide
+    int extra_bounce,                        // 1: trace x1 -> x2 and query the cache at x2
+    float4* __restrict__ out_x2_pos_depth,
+    float4* __restrict__ out_x2_snorm_rough,
+    float4* __restrict__ out_x2_wo,
+    half* __restrict__ out_x2_kd_f0_pack,
+    float4* __restrict__ out_x1_beta,        // BSDF weight x1 -> x2 (multiplies the cache term at x2)
+    float clamp_px,                          // > 0: Cycles-style clamp of the pixel contribution (see fl_clamp_pixel_contrib)
+    int match_sky_mis,                       // 1: no MIS down-weighting of sky misses where sky DI is off (rough < 0.14)
+    int match_guide_mis                      // 1: MIS weights use the unguided BSDF pdf, as DI does (throughput keeps the guided pdf)
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int num_pixels = width * height;
+    if (pix >= num_pixels) return;
+    if (extra_bounce) {
+        out_x2_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_x1_beta[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    float4 pd = pos_depth[pix];
+    if (pd.w <= 0.0f || pd.w > 1e5f) {
+        out_x1_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
+        out_x1_wo[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+        out_x1_direct[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        out_gi_wi_pdf[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+        out_gi_w_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_gi_w_spec[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    float3 pos = make_float3(pd.x, pd.y, pd.z);
+    float4 gn4 = gnorm_obj[pix];
+    float3 gn = make_float3(gn4.x, gn4.y, gn4.z);
+    float4 nr4 = snorm_rough[pix];
+    float3 sn = make_float3(nr4.x, nr4.y, nr4.z);
+    float rough = nr4.w;
+    float alpha = rough * rough;
+
+    const half* kdm = kd_metal + (size_t)pix * 4;
+    const half* f0t = f0_trans + (size_t)pix * 4;
+    float3 kd = make_float3(__half2float(kdm[0]), __half2float(kdm[1]), __half2float(kdm[2]));
+    float metallic = __half2float(kdm[3]);
+    float3 f0 = make_float3(__half2float(f0t[0]), __half2float(f0t[1]), __half2float(f0t[2]));
+    float3 wo = fl_safe_norm3(make_float3(cam.pos_x - pos.x, cam.pos_y - pos.y, cam.pos_z - pos.z));
+
+    FLRNG rng(seed ^ 0x517CC1B727220A95ULL, (unsigned long long)pix);
+
+    float lum_d = fl_luminance(kd);
+    float lum_s = fl_luminance(f0) + 0.04f;
+    float tot = lum_d + lum_s;
+    float p_diff = (tot <= 1e-6f) ? 0.5f : fl_clampf(lum_d / tot, 0.05f, 0.95f);
+    if (metallic > 0.99f || lum_d < 1e-5f) p_diff = 0.0f;
+    bool spec_only_smooth = (enable_nirc != 0) && (rough < 0.14f) && (lum_d < 0.12f);
+    if (spec_only_smooth) p_diff = 0.0f;
+    // smooth_diff_frac: keep a small diffuse share on these surfaces (explicit mixture pdf below)
+    const bool smooth_mix = spec_only_smooth && fl_smooth_diff_frac > 0.0f && metallic <= 0.99f && lum_d >= 1e-5f;
+    if (smooth_mix) { p_diff = fminf(fl_smooth_diff_frac, 0.95f); spec_only_smooth = false; }
+
+    float3 T, B;
+    fl_onb(sn, T, B);
+
+    float u0 = rng.next_f();
+    float u1 = rng.next_f();
+    float u2 = rng.next_f();
+
+    float3 wi;
+    float inv_guide = 1.0f;
+    if (u0 < p_diff) {
+        // Diffuse lobe: cosine-weighted hemisphere (optionally guided by NIRC 16-cell logits)
+        if (enable_nirc && nirc_q0_cells != nullptr && guide_strength > 0.0f) {
+            const FLNircCell* cells = (const FLNircCell*)(nirc_q0_cells + (size_t)pix * 64);
+            float cdf[16];
+            float total_m = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 16; ++b) {
+                float logit = fl_clampf(__half2float(cells[b].logit), -6.0f, 6.0f);
+                total_m += 0.01f + expf(logit);
+                cdf[b] = total_m;
+            }
+            float s_g = fl_clampf(guide_strength, 0.0f, 0.85f);
+            int bin = 0;
+            float prev_c = 0.0f, curr_c = 1.0f;
+            #pragma unroll
+            for (int b = 0; b < 16; ++b) {
+                float c_val = (1.0f - s_g) * ((float)(b + 1) * (1.0f / 16.0f)) + s_g * (cdf[b] / total_m);
+                if (u1 >= c_val && b < 15) {
+                    bin = b + 1;
+                    prev_c = c_val;
+                } else if (b == bin) {
+                    curr_c = (b == 15) ? 1.0f : c_val;
+                }
+            }
+            float span = fmaxf(curr_c - prev_c, 1e-4f);
+            inv_guide = 1.0f / (16.0f * span);
+            float uc = ((float)(bin >> 2) + fl_clampf((u1 - prev_c) / span, 0.0f, 0.9999f)) * 0.25f;
+            float vc = ((float)(bin & 3) + u2) * 0.25f;
+            float cos_t = sqrtf(fl_clampf(uc, 0.0f, 1.0f));
+            float sin_t = sqrtf(fmaxf(0.0f, 1.0f - uc));
+            float phi = 2.0f * FL_PI * vc;
+            wi = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(T, sin_t * cosf(phi)), fl_scale3(B, sin_t * sinf(phi))), fl_scale3(sn, cos_t)));
+        } else {
+            float r_c = sqrtf(u1);
+            float phi = 2.0f * FL_PI * u2;
+            float lx = r_c * cosf(phi);
+            float ly = r_c * sinf(phi);
+            float lz = sqrtf(fmaxf(0.0f, 1.0f - u1));
+            wi = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(T, lx), fl_scale3(B, ly)), fl_scale3(sn, lz)));
+        }
+    } else {
+        // Specular GGX VNDF
+        float3 wo_loc = make_float3(fl_dot3(wo, T), fl_dot3(wo, B), fl_dot3(wo, sn));
+        float3 h_loc = fl_sample_ggx_vndf_local(wo_loc, alpha, u1, u2);
+        float3 h = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(T, h_loc.x), fl_scale3(B, h_loc.y)), fl_scale3(sn, h_loc.z)));
+        wi = fl_safe_norm3(fl_sub3(fl_scale3(h, 2.0f * fl_dot3(wo, h)), wo));
+    }
+
+    if (fl_dot3(sn, wi) <= 0.0f || fl_dot3(gn, wi) <= 0.0f) {
+        out_x1_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
+        out_x1_wo[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+        out_x1_direct[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        out_gi_wi_pdf[pix] = make_float4(wi.x, wi.y, wi.z, 0.0f);
+        out_gi_w_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_gi_w_spec[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    float pdf_b = spec_only_smooth
+        ? fl_pdf_bsdf_gbuf(sn, make_float3(0.0f, 0.0f, 0.0f), f0, alpha, 1.0f, wo, wi)
+        : fl_pdf_bsdf_gbuf(sn, kd, f0, alpha, metallic, wo, wi);
+    if (smooth_mix) {
+        // the lobe probabilities above are not fl_pdf_bsdf_gbuf's, so form the mixture explicitly
+        float pdf_vndf = fl_pdf_bsdf_gbuf(sn, make_float3(0.0f, 0.0f, 0.0f), f0, alpha, 1.0f, wo, wi);
+        pdf_b = p_diff * (fmaxf(fl_dot3(sn, wi), 0.0f) / FL_PI) + (1.0f - p_diff) * pdf_vndf;
+    }
+    if (pdf_b <= 1e-10f) {
+        out_x1_pos_depth[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
+        out_x1_wo[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+        out_x1_direct[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        out_gi_wi_pdf[pix] = make_float4(wi.x, wi.y, wi.z, 0.0f);
+        out_gi_w_diff[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        out_gi_w_spec[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    int bin_0 = fl_nirc_dir_to_cell(wi, T, B, sn);
+    float guide_scale = 1.0f / fmaxf(inv_guide, 1e-4f);
+    if (u0 >= p_diff && enable_nirc && nirc_q0_cells != nullptr && guide_strength > 0.0f && p_diff > 0.0f) {
+        const FLNircCell* cells = (const FLNircCell*)(nirc_q0_cells + (size_t)pix * 64);
+        float total_m = 0.0f;
+        float bin_m = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            float logit = fl_clampf(__half2float(cells[b].logit), -6.0f, 6.0f);
+            float mv = 0.01f + expf(logit);
+            total_m += mv;
+            if (b == bin_0) bin_m = mv;
+        }
+        float s_g = fl_clampf(guide_strength, 0.0f, 0.85f);
+        float p_bin = (1.0f - s_g) * (1.0f / 16.0f) + s_g * (bin_m / fmaxf(total_m, 1e-6f));
+        guide_scale = 16.0f * p_bin;
+    }
+    float pdf_d_part = (spec_only_smooth || metallic > 0.99f || lum_d < 1e-5f) ? 0.0f : (p_diff * (fl_dot3(sn, wi) / FL_PI) * guide_scale);
+    float pdf_s_part = spec_only_smooth ? pdf_b : fmaxf(pdf_b - p_diff * (fl_dot3(sn, wi) / FL_PI), 0.0f);
+    float eff_pdf = pdf_d_part + pdf_s_part;
+    // pdf the light-sampling side assumes for this technique; any shared value keeps the MIS weights a partition of unity
+    float mis_pdf = (smooth_mix || (match_guide_mis && spec_only_smooth)) ? fl_pdf_bsdf_gbuf(sn, kd, f0, alpha, metallic, wo, wi)
+                  : (match_guide_mis ? pdf_b : eff_pdf);  // smooth_mix: DI's MIS assumes the unmodified lobe mix
+    float3 dd, sd;
+    fl_eval_demod_weights(sn, wo, wi, f0, alpha, dd, sd);
+    float3 w_diff = spec_only_smooth ? make_float3(0.0f, 0.0f, 0.0f) : fl_scale3(dd, 1.0f / fmaxf(eff_pdf, 1e-8f));
+    float3 w_spec = fl_scale3(sd, 1.0f / fmaxf(eff_pdf, 1e-8f));
+
+    out_gi_wi_pdf[pix] = make_float4(wi.x, wi.y, wi.z, eff_pdf);
+    out_gi_w_diff[pix] = make_float4(w_diff.x, w_diff.y, w_diff.z, (float)bin_0);
+    out_gi_w_spec[pix] = make_float4(w_spec.x, w_spec.y, w_spec.z, inv_guide);
+
+    // Trace indirect bounce ray
+    float3 bounce_orig = fl_offset_ray(pos, gn, 1.0f);
+    FLHit hit1 = fl_bvh_closest_hit(num_tris, nodes, positions, indices, bounce_orig, wi, 1e-4f, 1e8f);
+
+    if (!hit1.hit) {
+        // Environment miss: apply MIS with NEE (except near-mirror where pdf_b is huge)
+        float3 env_L = fl_eval_env_v2(wi, env, env_map, false);
+        float3 L_miss = env_L;
+        if (env.mode == 1) {
+            float pdf_sky_nee = (wi.z > 0.0f) ? (1.0f / (2.0f * FL_PI)) : 0.0f;
+            float w_sky = (pdf_sky_nee > 0.0f) ? fl_power_heuristic(mis_pdf, pdf_sky_nee) : 1.0f;
+            if (match_sky_mis && rough < 0.14f) w_sky = 1.0f;   // DI skips the sky here, so the BSDF sample is the only technique
+            L_miss = fl_scale3(env_L, w_sky);
+            if (env.sun_disc != 0 && wi.z > -0.02f) {
+                float3 sdir = fl_safe_norm3(make_float3(env.sun_x, env.sun_y, env.sun_z));
+                float half_ang = 0.5f * fmaxf(env.sun_ang_diam, 1e-4f);
+                float cos_max = cosf(half_ang);
+                float cos_g = fl_dot3(wi, sdir);
+                if (cos_g >= cos_max) {
+                    float omega = fmaxf(2.0f * FL_PI * (1.0f - cos_max), 1e-9f);
+                    float pdf_sun = 1.0f / omega;
+                    float w_sun = fl_power_heuristic(mis_pdf, pdf_sun);
+                    float3 beam = fl_sky_sun_beam_irradiance(env);
+                    float edge = fl_clampf((cos_g - cos_max) / fmaxf(1.0f - cos_max, 1e-9f), 0.0f, 1.0f);
+                    float limb = 0.85f + 0.225f * sqrtf(edge);
+                    L_miss = fl_add3(L_miss, fl_scale3(beam, (limb / omega) * w_sun));
+                }
+            }
+        } else if (env.mode == 2 && env_map && env_marginal_cdf && env_cond_cdf) {
+            float3 d = fl_safe_norm3(wi);
+            float phi = atan2f(d.x, d.y);
+            float u = (phi / (2.0f * FL_PI)) + 0.5f; u -= floorf(u);
+            float theta = acosf(fl_clampf(d.z, -1.0f, 1.0f));
+            float v = fl_clampf(theta / FL_PI, 0.0f, 1.0f);
+            int hw = env.hdri_width, hh = env.hdri_height;
+            int row = min(max((int)(v * hh), 0), hh - 1);
+            int col = min(max((int)(u * hw), 0), hw - 1);
+            float m_prev = (row > 0) ? env_marginal_cdf[row - 1] : 0.0f;
+            float pmf_r = fmaxf(env_marginal_cdf[row] - m_prev, 1e-12f);
+            const float* crow = env_cond_cdf + row * hw;
+            float c_prev = (col > 0) ? crow[col - 1] : 0.0f;
+            float pmf_c = fmaxf(crow[col] - c_prev, 1e-12f);
+            float pdf_hdri = (pmf_r * pmf_c * (float)(hw * hh)) / (2.0f * FL_PI * FL_PI * fmaxf(sinf(theta), 1e-6f));
+            L_miss = fl_scale3(env_L, (match_sky_mis && rough < 0.14f) ? 1.0f : fl_power_heuristic(mis_pdf, pdf_hdri));
+        }
+        L_miss = fl_sanitize3(L_miss, sample_clamp_indirect);
+        L_miss = fl_clamp_pixel_contrib(L_miss, w_diff, w_spec, kd, fl_schlick_approx_nv(f0, fl_dot3(sn, wo)), clamp_px);
+        out_x1_pos_depth[pix] = make_float4(wi.x, wi.y, wi.z, -2.0f); // -2 marks env miss
+        out_x1_snorm_rough[pix] = make_float4(0.0f, 0.0f, 1.0f, 0.5f);
+        out_x1_wo[pix] = make_float4(-wi.x, -wi.y, -wi.z, 0.0f);
+        out_x1_direct[pix] = make_float4(L_miss.x, L_miss.y, L_miss.z, 0.0f);
+        return;
+    }
+
+    float3 wo1 = fl_scale3(wi, -1.0f);
+    FLSurfaceSample s1 = fl_eval_surface(
+        hit1, wo1,
+        positions, normals, tangents, uvs, indices,
+        tri_mat_ids, tri_obj_ids, materials,
+        tex_data, tex_info
+    );
+    fl_blur_glossy(s1, pdf_b);  // no-op unless filter_glossy (Cycles tracks the unguided BSDF pdf)
+
+    float3 L1 = make_float3(0.0f, 0.0f, 0.0f);
+    if (s1.emission.x > 0.0f || s1.emission.y > 0.0f || s1.emission.z > 0.0f) {
+        if (num_emissive <= 0) {
+            L1 = s1.emission;
+        } else {
+            float pmf_per_area = tri_em_pmf_per_area[hit1.tri_id];
+            if (pmf_per_area > 0.0f) {
+                float cos_l = s1.double_sided ? fabsf(fl_dot3(s1.geom_n, wo1)) : fmaxf(fl_dot3(s1.geom_n, wo1), 0.0f);
+                float pdf_em_sa = (cos_l > 1e-6f) ? (pmf_per_area * hit1.t * hit1.t / cos_l) : 0.0f;
+                float w_b = fl_power_heuristic(mis_pdf, pdf_em_sa);
+                L1 = fl_scale3(s1.emission, w_b);
+            } else {
+                L1 = s1.emission;
+            }
+        }
+    }
+
+    // Direct NEE at secondary hit x1 (sample 1 active category to keep trace fast at 1080p)
+    L1 = fl_add3(L1, fl_gi_vertex_nee(s1, wo1, rng, num_tris, nodes, positions, uvs, indices, tri_mat_ids, materials,
+                                      tex_data, tex_info, num_lights, lights, num_emissive, em_tri_indices, em_tri_cdf,
+                                      env, env_map, env_marginal_cdf, env_cond_cdf));
+
+    // Optional explicit second bounce: continue x1 -> x2 by BSDF sampling, add what it finds
+    // (MIS-weighted emission / environment, NEE at x2) and leave the NIRC query to x2, so the
+    // cache's error reaches the image attenuated by x1's reflectance.
+    if (extra_bounce) {
+        float3 wi2, w2; float pdf2; bool tr2 = false;
+        if (fl_sample_bsdf(s1, wo1, rng, wi2, w2, pdf2, tr2) && isfinite(w2.x) && isfinite(w2.y) && isfinite(w2.z)) {
+            float3 orig2 = fl_offset_ray(s1.pos, s1.geom_n, tr2 ? -1.0f : 1.0f);
+            FLHit hit2 = fl_bvh_closest_hit(num_tris, nodes, positions, indices, orig2, wi2, 1e-4f, 1e8f);
+            if (!hit2.hit) {
+                L1 = fl_add3(L1, fl_mul3(w2, fl_gi_env_miss_mis(wi2, pdf2, env, env_map, env_marginal_cdf, env_cond_cdf)));
+            } else {
+                float3 wo2 = fl_scale3(wi2, -1.0f);
+                FLSurfaceSample s2 = fl_eval_surface(hit2, wo2, positions, normals, tangents, uvs, indices, tri_mat_ids, tri_obj_ids, materials, tex_data, tex_info);
+                fl_blur_glossy(s2, fminf(pdf_b, pdf2));
+                float3 L2 = make_float3(0.0f, 0.0f, 0.0f);
+                if (s2.emission.x > 0.0f || s2.emission.y > 0.0f || s2.emission.z > 0.0f) {
+                    float pmf_a = (num_emissive > 0) ? tri_em_pmf_per_area[hit2.tri_id] : 0.0f;
+                    if (pmf_a > 0.0f) {
+                        float cos_l = s2.double_sided ? fabsf(fl_dot3(s2.geom_n, wo2)) : fmaxf(fl_dot3(s2.geom_n, wo2), 0.0f);
+                        float pdf_em = (cos_l > 1e-6f) ? (pmf_a * hit2.t * hit2.t / cos_l) : 0.0f;
+                        L2 = fl_scale3(s2.emission, fl_power_heuristic(pdf2, pdf_em));
+                    } else {
+                        L2 = s2.emission;
+                    }
+                }
+                L2 = fl_add3(L2, fl_gi_vertex_nee(s2, wo2, rng, num_tris, nodes, positions, uvs, indices, tri_mat_ids, materials,
+                                                  tex_data, tex_info, num_lights, lights, num_emissive, em_tri_indices, em_tri_cdf,
+                                                  env, env_map, env_marginal_cdf, env_cond_cdf));
+                L1 = fl_add3(L1, fl_mul3(w2, L2));
+                out_x2_pos_depth[pix] = make_float4(s2.pos.x, s2.pos.y, s2.pos.z, hit2.t);
+                out_x2_snorm_rough[pix] = make_float4(s2.shading_n.x, s2.shading_n.y, s2.shading_n.z, s2.roughness);
+                out_x2_wo[pix] = make_float4(wo2.x, wo2.y, wo2.z, 0.0f);
+                half* pk2 = out_x2_kd_f0_pack + (size_t)pix * 8;
+                pk2[0] = __float2half(s2.kd.x); pk2[1] = __float2half(s2.kd.y); pk2[2] = __float2half(s2.kd.z);
+                pk2[3] = __float2half(s2.metallic);
+                pk2[4] = __float2half(s2.f0.x); pk2[5] = __float2half(s2.f0.y); pk2[6] = __float2half(s2.f0.z);
+                pk2[7] = __float2half(s2.roughness);
+                out_x1_beta[pix] = make_float4(fminf(w2.x, 4.0f), fminf(w2.y, 4.0f), fminf(w2.z, 4.0f), 0.0f);
+            }
+        }
+    }
 
     // Fast 1-bounce mirror/glossy continuation when both primary and secondary are low-roughness
     // (preserves sharp reflections-in-reflections on chrome/gold/water)
-    if (rough < 0.18f && s1.roughness < 0.22f) {
+    if (!extra_bounce && rough < 0.18f && s1.roughness < 0.22f) {
         float3 wi2, w2; float pdf2; bool tr2 = false;
         if (fl_sample_bsdf(s1, wo1, rng, wi2, w2, pdf2, tr2)) {
             float3 orig2 = fl_offset_ray(s1.pos, s1.geom_n, tr2 ? -1.0f : 1.0f);
@@ -1130,6 +1325,7 @@ extern "C" __global__ void fl_gi_trace_and_nee_kernel(
     }
 
     L1 = fl_sanitize3(L1, sample_clamp_indirect);
+    L1 = fl_clamp_pixel_contrib(L1, w_diff, w_spec, kd, fl_schlick_approx_nv(f0, fl_dot3(sn, wo)), clamp_px);
 
     out_x1_pos_depth[pix] = make_float4(s1.pos.x, s1.pos.y, s1.pos.z, hit1.t);
     out_x1_snorm_rough[pix] = make_float4(s1.shading_n.x, s1.shading_n.y, s1.shading_n.z, s1.roughness);
@@ -1181,6 +1377,10 @@ struct FLNircBounceEpilogue {
             float3 T1, B1;
             fl_onb(n1, T1, B1);
             float NdotV1 = fmaxf(fl_dot3(n1, wo1), 1e-4f);
+            if (fl_diel_layer_enable) {  // diffuse under the dielectric layer, as in the explicit evaluation
+                float3 E1 = fl_diel_layer_E(fl_diffuse_f0(f01), r1, NdotV1);
+                kd1 = fl_mul3(kd1, make_float3(1.0f - E1.x, 1.0f - E1.y, 1.0f - E1.z));
+            }
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int b = group * 8 + k;
@@ -1194,6 +1394,7 @@ struct FLNircBounceEpilogue {
                 float D1 = fl_ggx_D(NdotH1, a1);
                 float G1 = fl_ggx_G2(NdotV1, NdotL1, a1);
                 float3 F1 = fl_fresnel_schlick(f01, VdotH1);
+                if (fl_ms_enable) F1 = fl_mul3(F1, fl_ggx_ms_scale(NdotV1, a1, f01));
                 float spec_w = (D1 * G1) / fmaxf(4.0f * NdotV1 * fmaxf(NdotL1 / FL_PI, 1e-4f), 1e-4f);
                 spec_w = fminf(spec_w, 4.0f);
                 irrad_s = fl_add3(irrad_s, fl_scale3(fl_mul3(F1, qc), spec_w));
@@ -1266,7 +1467,13 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
     FLGIReservoir* __restrict__ out_gi_res,
     float4* __restrict__ out_diff_gi,
     float4* __restrict__ out_spec_gi,
-    float4* __restrict__ out_lo_x1 // full L_o(x1) for training replay
+    float4* __restrict__ out_lo_x1, // full L_o(x1) for training replay
+    const float4* __restrict__ x1_beta, // extra bounce: cache term is at x2, weighted by this (or null)
+    int gi_reuse_flags,                 // bit 1: a reused sample rejected by the normal/direction tests adds no M;
+                                        // bit 2: likewise for one rejected by the Jacobian test
+    float clamp_px,                     // > 0: Cycles-style clamp of the pixel contribution
+    int gi_cap_t,                       // > 0: cap on the temporal reservoir's M (camera moving)
+    int gi_cap_s                        // > 0: cap on each spatial neighbour's M (camera moving)
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int num_pixels = width * height;
@@ -1308,11 +1515,15 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
 
     if (enable_nirc && x1pd.w > 0.0f && nirc_q1_bounce != nullptr) {
         float4 nb = nirc_q1_bounce[pix];
-        L_x1 = fl_add3(L_x1, make_float3(nb.x, nb.y, nb.z));
+        float3 qb = make_float3(nb.x, nb.y, nb.z);
+        if (x1_beta != nullptr) {
+            float4 bt = x1_beta[pix];
+            qb = fl_mul3(qb, make_float3(bt.x, bt.y, bt.z));
+        }
+        L_x1 = fl_add3(L_x1, qb);
     }
 
     L_x1 = fl_sanitize3(L_x1, sample_clamp_indirect * 2.0f);
-    out_lo_x1[pix] = make_float4(L_x1.x, L_x1.y, L_x1.z, 0.0f);
 
     float4 wip = gi_wi_pdf[pix];
     float3 wi = make_float3(wip.x, wip.y, wip.z);
@@ -1321,6 +1532,9 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
     float4 ws4 = gi_w_spec[pix];
     float3 w_diff = make_float3(wd4.x, wd4.y, wd4.z);
     float3 w_spec = make_float3(ws4.x, ws4.y, ws4.z);
+    float3 Fv_px = fl_schlick_approx_nv(f0, fl_dot3(sn, wo));
+    L_x1 = fl_clamp_pixel_contrib(L_x1, w_diff, w_spec, kd, Fv_px, clamp_px);
+    out_lo_x1[pix] = make_float4(L_x1.x, L_x1.y, L_x1.z, 0.0f);
     int bin_0 = (int)wd4.w;
 
     // Raw 1-bounce demodulated GI estimate
@@ -1339,7 +1553,8 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
             float3 qc = fl_nirc_cell_to_linear(q0[b]);
             float3 db = fl_nirc_cell_to_dir(b, T0, B0, sn);
             float3 h0 = fl_safe_norm3(fl_add3(wo, db));
-            float3 F0 = fl_fresnel_schlick(f0, fmaxf(fl_dot3(wo, h0), 0.0f));
+            float3 F0 = fl_fresnel_schlick(fl_diffuse_f0(f0), fmaxf(fl_dot3(wo, h0), 0.0f));
+            if (fl_diel_layer_enable) F0 = fl_diel_layer_E(fl_diffuse_f0(f0), rough, fl_dot3(sn, wo));
             e_q = fl_add3(e_q, fl_mul3(make_float3(1.0f - F0.x, 1.0f - F0.y, 1.0f - F0.z), qc));
         }
         e_q = fl_scale3(e_q, 1.0f / 16.0f);
@@ -1404,6 +1619,7 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
                 FLGIReservoir pr = prev_gi_res[qpix];
                 if (pr.M > 0) {
                     int m_clamped = min(pr.M, (rough < 0.15f) ? 4 : 12);
+                    if (gi_cap_t > 0) m_clamped = min(m_clamped, gi_cap_t);
                     r.M += m_clamped;
                     if (pr.valid > 0 && pr.W > 0.0f) {
                         float3 pwi;
@@ -1435,8 +1651,10 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
                             pwi = fl_safe_norm3(make_float3(pr.x1_x, pr.x1_y, pr.x1_z));
                         }
 
+                        bool counted = false;
                         if (ok && fl_dot3(gn, pwi) > 0.0f && fl_dot3(sn, pwi) > 0.0f) {
                             if (rough >= 0.15f || fl_dot3(pwi, wi) > 0.94f) {
+                                counted = true;
                                 float3 lo_p = make_float3(pr.lo_x, pr.lo_y, pr.lo_z);
                                 float3 f_cos = fl_eval_bsdf_total_from_gbuf(sn, kd, f0, alpha, wo, pwi);
                                 float p_hat = fl_luminance(fl_mul3(f_cos, lo_p));
@@ -1453,6 +1671,7 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
                                 }
                             }
                         }
+                        if (!counted && (gi_reuse_flags & (ok ? 1 : 2))) r.M -= m_clamped;
                     }
                 }
             }
@@ -1473,7 +1692,7 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
                     if (sn.x * nnr.x + sn.y * nnr.y + sn.z * nnr.z <= 0.90f) continue;
                     FLGIReservoir pr = prev_gi_res[npix];
                     if (pr.M <= 0) continue;
-                    int m_n = min(pr.M, 4);
+                    int m_n = min(pr.M, (gi_cap_s > 0) ? gi_cap_s : 4);
                     r.M += m_n;
                     if (pr.valid <= 0 || pr.W <= 0.0f) continue;
                     float3 pwi; float jac = 1.0f; bool ok = true;
@@ -1500,7 +1719,9 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
                     } else {
                         pwi = fl_safe_norm3(make_float3(pr.x1_x, pr.x1_y, pr.x1_z));
                     }
+                    bool counted = false;
                     if (ok && fl_dot3(gn, pwi) > 0.0f && fl_dot3(sn, pwi) > 0.0f) {
+                        counted = true;
                         float3 lo_p = make_float3(pr.lo_x, pr.lo_y, pr.lo_z);
                         float3 f_cos = fl_eval_bsdf_total_from_gbuf(sn, kd, f0, alpha, wo, pwi);
                         float p_hat = fl_luminance(fl_mul3(f_cos, lo_p));
@@ -1516,6 +1737,7 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
                             }
                         }
                     }
+                    if (!counted && (gi_reuse_flags & (ok ? 1 : 2))) r.M -= m_n;
                 }
             }
         }
@@ -1545,6 +1767,15 @@ extern "C" __global__ void fl_gi_combine_and_reuse_kernel(
 
     final_d = fl_sanitize3(final_d, sample_clamp_indirect * 2.0f);
     final_s = fl_sanitize3(final_s, sample_clamp_indirect * 2.0f);
+    if (clamp_px > 0.0f && !fl_clamp_px_sample_only) {
+        float3 cp = fl_add3(fl_mul3(kd, final_d), fl_mul3(Fv_px, final_s));
+        float csum = cp.x + cp.y + cp.z;
+        if (csum > clamp_px) {
+            float k = clamp_px / csum;
+            final_d = fl_scale3(final_d, k);
+            final_s = fl_scale3(final_s, k);
+        }
+    }
 
     out_gi_res[pix] = r;
     out_diff_gi[pix] = make_float4(final_d.x, final_d.y, final_d.z, 0.0f);
@@ -1602,6 +1833,10 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
     float* __restrict__ out_beta,       // [3*B, 3]
     int* __restrict__ out_next_valid,   // [3*B]
     int* __restrict__ out_valid         // [3*B]
+,
+    int fixed_depth,                    // > 0: every cache target covers exactly this many further vertices (match the reference's bounce limit)
+    int terminal_le,                    // 1: a depth-limited target also gets the next vertex's MIS-weighted emission (no NEE), as Cycles' last bounce
+    float depth_frac                    // > 0: target = T(fixed_depth) + depth_frac * (T(fixed_depth + 1) - T(fixed_depth))
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= batch_paths) return;
@@ -1642,10 +1877,12 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
     v_bin[0] = fl_nirc_dir_to_cell(wi0, T0, B0, sn0);
 
     float3 L_b_arr[7];
+    float3 Le_arr[7];   // emission / environment part of L_b_arr (no NEE)
     float3 w_b_arr[7];
     int v_hit[7];
     for (int k = 0; k < 7; ++k) {
         L_b_arr[k] = make_float3(0.0f, 0.0f, 0.0f);
+        Le_arr[k] = make_float3(0.0f, 0.0f, 0.0f);
         w_b_arr[k] = make_float3(0.0f, 0.0f, 0.0f);
         v_hit[k] = 0;
     }
@@ -1653,6 +1890,7 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
     float3 orig = fl_offset_ray(pos0, gn0, 1.0f);
     float3 dir = wi0;
     float last_pdf = fmaxf(fl_dot3(sn0, wi0) / FL_PI, 1e-4f);
+    float min_ray_pdf = last_pdf;  // filter_glossy: smallest sampling pdf along the replay path
     int max_b = min(max_bounces, 6);
     int steps_done = 0;
 
@@ -1668,6 +1906,7 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
                 add_L = fl_scale3(env_L, w_s);
             }
             L_b_arr[b] = fl_sanitize3(add_L, sample_clamp_indirect);
+            Le_arr[b] = L_b_arr[b];
             v_hit[b] = 0;
             break;
         }
@@ -1679,6 +1918,7 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
             tri_mat_ids, tri_obj_ids, materials,
             tex_data, tex_info
         );
+        fl_blur_glossy(sb, min_ray_pdf);
 
         float3 L_b = make_float3(0.0f, 0.0f, 0.0f);
         if (sb.emission.x > 0.0f || sb.emission.y > 0.0f || sb.emission.z > 0.0f) {
@@ -1695,6 +1935,7 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
             }
         }
 
+        Le_arr[b] = fl_sanitize3(L_b, sample_clamp_indirect);
         float3 sh_o = fl_offset_ray(sb.pos, sb.geom_n, 1.0f);
         if (num_lights > 0) {
             int li = (num_lights == 1) ? 0 : min((int)(rng.next_f() * num_lights), num_lights - 1);
@@ -1728,6 +1969,26 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
                     L_b = fl_add3(L_b, fl_scale3(fl_mul3(fc, fl_eval_physical_sky_v2(swi, env, false)), fl_power_heuristic(p_sky, fl_pdf_bsdf(sb, wo_b, swi)) / p_sky));
                 }
             }
+            // Sun disc by light sampling alone (no MIS): this path's sky misses never include the disc.
+            if (fl_replay_sun_enable && env.sun_disc != 0 && env.sun_z > -0.02f) {
+                float3 sdir = fl_safe_norm3(make_float3(env.sun_x, env.sun_y, env.sun_z));
+                float cos_max = cosf(0.5f * fmaxf(env.sun_ang_diam, 1e-4f));
+                float omega = fmaxf(2.0f * FL_PI * (1.0f - cos_max), 1e-9f);
+                float su1 = rng.next_f(), su2 = rng.next_f();
+                float cos_t = (1.0f - su1) + su1 * cos_max;
+                float s_sin = sqrtf(fmaxf(0.0f, 1.0f - cos_t * cos_t));
+                float sphi = 2.0f * FL_PI * su2;
+                float3 Ts, Bs; fl_onb(sdir, Ts, Bs);
+                float3 sun_wi = fl_safe_norm3(fl_add3(fl_add3(fl_scale3(Ts, s_sin * cosf(sphi)), fl_scale3(Bs, s_sin * sinf(sphi))), fl_scale3(sdir, cos_t)));
+                if (fl_dot3(sb.geom_n, sun_wi) > 0.0f && fl_dot3(sb.shading_n, sun_wi) > 0.0f) {
+                    float3 fc = fl_eval_bsdf_cos(sb, wo_b, sun_wi);
+                    if ((fc.x > 0.0f || fc.y > 0.0f || fc.z > 0.0f) && !fl_bvh_any_hit(num_tris, nodes, positions, indices, sh_o, sun_wi, 1e-4f, 1e8f)) {
+                        float edge = fl_clampf((cos_t - cos_max) / fmaxf(1.0f - cos_max, 1e-9f), 0.0f, 1.0f);
+                        float3 sun_rad = fl_scale3(fl_sky_sun_beam_irradiance(env), (0.85f + 0.225f * sqrtf(edge)) / omega);
+                        L_b = fl_add3(L_b, fl_scale3(fl_mul3(fc, sun_rad), omega));
+                    }
+                }
+            }
         }
 
         L_b_arr[b] = fl_sanitize3(L_b, sample_clamp_indirect);
@@ -1755,11 +2016,12 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
         orig = fl_offset_ray(sb.pos, sb.geom_n, tr_n ? -1.0f : 1.0f);
         dir = wi_n;
         last_pdf = pdf_n;
+        min_ray_pdf = fminf(min_ray_pdf, pdf_n);
     }
 
     // Backward suffix accumulation: tail_in[b] = radiance arriving at vertex b from wi_b
     float3 tail_in[7];
-    tail_in[steps_done] = L_b_arr[steps_done + 1]; // 0
+    tail_in[steps_done] = make_float3(0.0f, 0.0f, 0.0f); // nothing beyond the last vertex (was an out-of-bounds read at steps_done == 6)
     float3 cur_tail = make_float3(0.0f, 0.0f, 0.0f);
     for (int b = steps_done; b >= 1; --b) {
         float3 L_out_b = fl_add3(L_b_arr[b], fl_mul3(w_b_arr[b], cur_tail));
@@ -1778,6 +2040,23 @@ extern "C" __global__ void fl_nirc_trace_multibounce_replay_kernel(
         out_rough[s_id] = v_rough[b];
         out_bin[s_id] = v_bin[b];
         float3 tgt = tail_in[b];
+        if (fixed_depth > 0) {
+            float3 tD[2];
+            int n_d = (depth_frac > 0.0f) ? 2 : 1;
+            for (int di = 0; di < n_d; ++di) {
+                int last = min(steps_done, b + fixed_depth + di);
+                float3 t = make_float3(0.0f, 0.0f, 0.0f);
+                // Cycles' last bounce: the next vertex contributes its MIS-weighted emission only
+                if (terminal_le && last < steps_done && last + 1 <= 6) t = Le_arr[last + 1];
+                for (int k = last; k >= b + 1; --k) {
+                    float3 Lo = L_b_arr[k];
+                    if (k < last || (terminal_le && last < steps_done)) Lo = fl_add3(Lo, fl_mul3(w_b_arr[k], t));
+                    t = fl_sanitize3(Lo, sample_clamp_indirect);
+                }
+                tD[di] = t;
+            }
+            tgt = (n_d == 2) ? fl_add3(tD[0], fl_scale3(fl_sub3(tD[1], tD[0]), depth_frac)) : tD[0];
+        }
         out_tgt[s_id * 3 + 0] = tgt.x; out_tgt[s_id * 3 + 1] = tgt.y; out_tgt[s_id * 3 + 2] = tgt.z;
 
         int nv = (v_hit[b + 1] != 0) ? 1 : 0;

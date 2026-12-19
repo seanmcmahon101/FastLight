@@ -355,6 +355,7 @@ def run_pretrain(
                         np.uint64(rp_beta.data_ptr()),
                         np.uint64(rp_nvalid.data_ptr()),
                         np.uint64(rp_valid.data_ptr()),
+                        np.int32(0), np.int32(0), np.float32(0.0),  # cache_depth, cache_terminal_le, cache_depth_frac: shipping defaults (full-depth targets)
                     ),
                     stream=cp_stream,
                 )

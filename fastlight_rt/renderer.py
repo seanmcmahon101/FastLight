@@ -320,7 +320,7 @@ def _get_pt_module() -> cp.RawModule:
     if _PT_MODULE is None:
         import hashlib
         h = hashlib.sha256()
-        for fname in ("bvh_kernels.cuh", "bsdf_kernels.cuh", "sky_kernels.cuh"):
+        for fname in ("bvh_kernels.cuh", "bsdf_kernels.cuh", "sky_kernels.cuh", "ggx_ms_table.cuh"):
             h.update((_KERNELS_DIR / fname).read_bytes())
         src = f"// headers_sha256: {h.hexdigest()[:16]}\n" + _PT_KERNEL_SRC
         _PT_MODULE = cp.RawModule(

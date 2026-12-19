@@ -27,6 +27,7 @@ def get_restir_module() -> Any:
         for p in (
             _RT_KERNELS_DIR / "bvh_kernels.cuh",
             _RT_KERNELS_DIR / "bsdf_kernels.cuh",
+            _RT_KERNELS_DIR / "ggx_ms_table.cuh",
             _RT_KERNELS_DIR / "sky_kernels.cuh",
             _NEURAL_KERNELS_DIR / "sky_v2.cuh",
             _NEURAL_KERNELS_DIR / "nirc_kernels.cuh",
@@ -78,6 +79,7 @@ class ReSTIRBuffers:
         self.di_res_a = torch.zeros((n, 48), device=dev, dtype=torch.uint8)
         self.di_res_b = torch.zeros((n, 48), device=dev, dtype=torch.uint8)
         self.sun_diff = torch.zeros((n, 4), device=dev, dtype=torch.float32)
+        self.lamp_diff = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.sun_spec = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.diff_di = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.spec_di = torch.zeros((n, 4), device=dev, dtype=torch.float32)
@@ -90,6 +92,11 @@ class ReSTIRBuffers:
         self.x1_wo = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.x1_direct = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.x1_kd_f0_pack = torch.zeros((n, 8), device=dev, dtype=torch.float16)
+        self.x2_pos_depth = torch.zeros((n, 4), device=dev, dtype=torch.float32)
+        self.x2_snorm_rough = torch.zeros((n, 4), device=dev, dtype=torch.float32)
+        self.x2_wo = torch.zeros((n, 4), device=dev, dtype=torch.float32)
+        self.x2_kd_f0_pack = torch.zeros((n, 8), device=dev, dtype=torch.float16)
+        self.x1_beta = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.gi_wi_pdf = torch.empty((n, 4), device=dev, dtype=torch.float32)
         self.gi_w_diff = torch.empty((n, 4), device=dev, dtype=torch.float32)
         self.gi_w_spec = torch.empty((n, 4), device=dev, dtype=torch.float32)

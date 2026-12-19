@@ -39,3 +39,10 @@ scenes/exported/
 
 # Blender-baked AgX table: loaded at runtime by fastlight_rt/agx.py
 !fastlight_rt/data/agx_lut.npz
+
+# Generated training and head-to-head test scenes (.blend, exports, previews):
+# rebuilt by scenes/generate_training_scenes.py and scenes/generate_round{3,4,5}_scenes.py
+scenes/training/
+scenes/round3/
+scenes/round4/
+scenes/round5/
